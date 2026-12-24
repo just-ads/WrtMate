@@ -1,0 +1,3 @@
+[submodule "deliverables"]
+	path = deliverables
+	url = https://github.com/just-ads/WrtMate-Deliverables.git
