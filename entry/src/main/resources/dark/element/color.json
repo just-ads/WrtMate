@@ -1,0 +1,18 @@
+{
+  "color": [
+    { "name": "canvas", "value": "#000000" },
+    { "name": "surface", "value": "#1C1C1E" },
+    { "name": "control", "value": "#2C2C2E" },
+    { "name": "ink", "value": "#F2F2F7" },
+    { "name": "muted", "value": "#A6A6AC" },
+    { "name": "brand", "value": "#317AF7" },
+    { "name": "action_text", "value": "#639FFF" },
+    { "name": "action_fill", "value": "#216BE2" },
+    { "name": "danger_text", "value": "#FF8275" },
+    { "name": "hero_start", "value": "#103879" },
+    { "name": "hero_end", "value": "#145BC3" },
+    { "name": "tag", "value": "#162B4C" },
+    { "name": "pale", "value": "#0C392E" },
+    { "name": "positive", "value": "#58D7AB" }
+  ]
+}
