@@ -3,6 +3,8 @@ import { webview } from '@kit.ArkWeb'
 import { AppIcon, Icon } from '../components/AppIcon'
 import { authenticate } from '../data/Store'
 import { clearCredentials, countCredentials } from '../data/Vault'
+import { management } from '../web/OpenWrtAuthManager'
+import { closeSshSession } from '../ssh/Terminal'
 import { AppState, RouterProfile, SettingsData } from '../model/Types'
 import { pickJson, writeJson } from './JsonFile'
 import { exportTopology, importTopology } from './Topology'
@@ -155,7 +157,15 @@ export struct Settings {
 
   private async beginClear(credentials: boolean): Promise<void> {
     this.busy = true
+    try {
+      await management.clear()
+    } catch {
+      this.busy = false
+      this.toast('清理管理会话失败，请解锁设备后重试')
+      return
+    }
     if (credentials) {
+      closeSshSession()
       try {
         await clearCredentials()
       } catch (error) {

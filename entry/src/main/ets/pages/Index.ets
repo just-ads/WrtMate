@@ -2,11 +2,18 @@ import { common, ConfigurationConstant } from '@kit.AbilityKit'
 import { BusinessError, commonEventManager } from '@kit.BasicServicesKit'
 import { window } from '@kit.ArkUI'
 import { connection } from '@kit.NetworkKit'
+import { foreground } from '../Foreground'
 import { ICON_FONT } from '../components/AppIcon'
 import { Home } from './Home'
 import { Editor } from '../editor/Editor'
 import { Settings } from '../settings/Settings'
 import { WebPanel } from '../web/Panel'
+import { management } from '../web/OpenWrtAuthManager'
+import { Workbench } from './Workbench'
+import { removeSsh } from '../ssh/SshStore'
+import { closeSshSession } from '../ssh/Terminal'
+import { setLoginBlocked } from '../data/SessionVault'
+import { clearManagementTrust } from '../web/ManagementTrust'
 import { authenticate, loadState, saveState } from '../data/Store'
 import { readCredential, removeCredential, saveCredential } from '../data/Vault'
 import { address, AppState, Credential, emptyState, newRouter, newService, RouterProfile, ServiceEndpoint,
@@ -35,7 +42,14 @@ struct Index {
   @State private editingService: ServiceEndpoint = newService('', false)
   @State private selected: ServiceEndpoint = newService('', false)
   @State private backTick: number = 0
+  @State private foreground: boolean = false
+  @State private networkTick: number = 0
+  private destination: string = 'monitor'
   private scan?: ScanSession
+  private probing?: ScanSession
+  private refreshPending: boolean = false
+  private networkPending: boolean = false
+  private manualChannel?: string
   private monitor?: connection.NetConnection
   private monitoring: boolean = false
   private generation: number = 0
@@ -64,6 +78,8 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    foreground.subscribe(this.visibilityChanged)
+    this.visibilityChanged(foreground.active)
     this.getUIContext().getFont().registerFont({ familyName: ICON_FONT, familySrc: $rawfile('fonts/tabler-outline.ttf') })
     try {
       this.mainWindow = this.contextOfPage().windowStage.getMainWindowSync()
@@ -78,12 +94,16 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    foreground.setPage(false)
+    foreground.unsubscribe(this.visibilityChanged)
     this.unwatchConsent()
     this.mainWindow?.off('avoidAreaChange', this.onAvoidAreaChange)
     this.stopAccess()
   }
 
   private stopAccess(): void {
+    management.release()
+    closeSshSession()
     this.generation++
     clearTimeout(this.timer)
     this.scan?.cancel()
@@ -133,8 +153,32 @@ struct Index {
   }
 
   onPageShow(): void {
-    if (this.phase === 'pendingConsent') {
+    foreground.setPage(true)
+  }
+
+  onPageHide(): void {
+    foreground.setPage(false)
+  }
+
+  private readonly visibilityChanged = (active: boolean): void => {
+    management.setForeground(active)
+    this.foreground = active
+    if (!active) {
+      clearTimeout(this.timer)
+      if (this.scan && this.probing) {
+        this.generation++
+        this.probing.cancel()
+        this.probing = undefined
+        this.refreshPending = true
+        this.scanning = false
+      }
+    } else if (this.phase === 'pendingConsent') {
       this.checkConsent()
+    } else if (this.scan && this.refreshPending) {
+      if (this.networkPending) {
+        this.networkTick++
+      }
+      this.refresh(false, this.manualChannel)
     }
   }
 
@@ -180,6 +224,7 @@ struct Index {
     }
     this.showingPolicy = false
     this.stopAccess()
+    this.clearManagement()
     this.data = emptyState()
     this.editingRouter = newRouter()
     this.editingService = newService('', false)
@@ -198,6 +243,8 @@ struct Index {
   }
 
   private async start(): Promise<void> {
+    management.release()
+    closeSshSession()
     this.phase = 'loading'
     const token = ++this.generation
     try {
@@ -227,10 +274,12 @@ struct Index {
     }
     this.phase = 'home'
     this.scan = new ScanSession()
+    this.networkPending = false
     const monitor = connection.createNetConnection()
     this.monitor = monitor
     monitor.on('netAvailable', () => this.networkChanged(monitor))
     monitor.on('netLost', () => this.networkChanged(monitor))
+    monitor.on('netConnectionPropertiesChange', () => this.networkChanged(monitor))
     monitor.register((error) => {
       // Registration can finish after withdrawal or even after a new consent.
       if (this.monitor !== monitor) {
@@ -252,7 +301,19 @@ struct Index {
       return
     }
     clearTimeout(this.timer)
-    this.timer = setTimeout(() => this.refresh(), 100)
+    this.refreshPending = true
+    this.manualChannel = undefined
+    if (!this.foreground) {
+      this.networkPending = true
+      return
+    }
+    this.networkTick++
+    const timer = setTimeout(() => {
+      if (this.foreground && this.timer === timer && this.refreshPending && this.monitor === monitor) {
+        this.refresh()
+      }
+    }, 100)
+    this.timer = timer
   }
 
   private active(): RouterProfile {
@@ -292,11 +353,32 @@ struct Index {
     }
   }
 
-  private async refresh(reset: boolean = false): Promise<void> {
-    const scan = this.scan
-    if (!scan) {
+  private clearManagement(): void {
+    management.clear().catch(() => this.toast('未能清除本机管理会话，请解锁后清理浏览数据'))
+  }
+
+  private updateRoute(route: RouteState): void {
+    if (this.route.activeChannel !== 'offline' && this.route.activeChannel !== route.activeChannel) {
+      if (route.activeChannel === 'offline') {
+        management.release()
+      } else {
+        this.clearManagement()
+      }
+    }
+    this.route = route
+  }
+
+  private async refresh(reset: boolean = false, manual?: string): Promise<void> {
+    const lifetime = this.scan
+    if (!lifetime) {
       return
     }
+    clearTimeout(this.timer)
+    this.probing?.cancel()
+    this.probing = undefined
+    this.refreshPending = !this.foreground
+    this.networkPending = false
+    this.manualChannel = manual
     const token = ++this.generation
     const router = this.active()
     const settings = this.data.settings
@@ -304,23 +386,29 @@ struct Index {
       this.cards = router.services.filter((s: ServiceEndpoint) => s.source !== 'core_luci')
       this.online = []
       this.secured = false
-      this.route = offline()
+      this.updateRoute(offline())
     }
-    this.scanning = !!router.id
-    if (!router.id) {
+    this.scanning = !!router.id && this.foreground
+    if (!this.scanning) {
       return
     }
+    // Cancelling probes must not invalidate an in-flight configuration save.
+    const scan = new ScanSession()
+    const cancel = (): void => scan.cancel()
+    lifetime.track(cancel)
+    this.probing = scan
     this.checkCredential(this.core(), token)
     try {
-      const route = await resolveRoute(router, settings, (direct: RouteState) => {
+      const route: RouteState = manual ? { networkType: this.route.networkType, activeChannel: manual,
+        latencyMs: -1, lastCheckedAt: Date.now() } : await resolveRoute(router, settings, (direct: RouteState) => {
         if (token === this.generation) {
-          this.route = direct
+          this.updateRoute(direct)
         }
       }, scan)
       if (token !== this.generation) {
         return
       }
-      this.route = route
+      this.updateRoute(route)
       if (this.phase === 'web' && (route.activeChannel === 'offline' || !address(this.selected, route.activeChannel))) {
         this.phase = 'home'
         this.toast(route.activeChannel === 'offline' ? '无法连接' : '服务未配置当前网络地址')
@@ -337,7 +425,7 @@ struct Index {
       }
     } catch (_) {
       if (token === this.generation) {
-        this.route = offline()
+        this.updateRoute(offline())
         if (this.phase === 'web') {
           this.phase = 'home'
         }
@@ -345,6 +433,10 @@ struct Index {
         this.toast('无法连接')
       }
     } finally {
+      lifetime.untrack(cancel)
+      if (this.probing === scan) {
+        this.probing = undefined
+      }
       if (token === this.generation) {
         this.scanning = false
       }
@@ -365,6 +457,10 @@ struct Index {
       await saveState(this.contextOfPage(), next)
       if (scan.cancelled) {
         throw new Error('隐私授权已撤回')
+      }
+      if (activeId !== this.data.activeId) {
+        this.clearManagement()
+        closeSshSession()
       }
       this.data = next
     } finally {
@@ -428,6 +524,9 @@ struct Index {
       }
       throw new Error('节点配置保存失败')
     }
+    if (core && previous) {
+      this.clearManagement()
+    }
     this.sheet = false
     this.refresh(true)
     if (previous) {
@@ -453,6 +552,19 @@ struct Index {
     this.sheet = false
     this.refresh(true)
     await this.erase(ids)
+    if (removeNode) {
+      await setLoginBlocked(node.id, false).catch(() => this.toast('未能清理已删除节点的退出标记'))
+      try {
+        await removeSsh(node.id)
+      } catch {
+        this.toast('节点已删除，但 SSH 配置与信任清理失败')
+      }
+      try {
+        await clearManagementTrust(node.id)
+      } catch {
+        this.toast('节点已删除，但证书信任记录清理失败')
+      }
+    }
   }
 
   private async configure(value: SettingsData): Promise<void> {
@@ -515,7 +627,7 @@ struct Index {
       this.sheet = false
     } else if (this.phase === 'settings') {
       this.phase = 'home'
-    } else if (this.phase === 'web') {
+    } else if (this.phase === 'web' || this.phase === 'workbench') {
       this.backTick++
     } else {
       return false
@@ -563,8 +675,14 @@ struct Index {
         address(this.selected, this.route.activeChannel)) {
         ForEach([this.selected], (s: ServiceEndpoint) => {
           WebPanel({ service: s, services: this.panelList(), channel: this.route.activeChannel,
+            nodeName: this.active().name, bottomInset: this.bottomInset,
             fullscreen: this.data.settings.fullscreen, backTick: this.backTick,
-            onHome: () => { this.phase = 'home' },
+            onHome: () => {
+              this.phase = 'home'
+              if (s.source === 'core_luci') {
+                this.checkCredential(this.core(), this.generation)
+              }
+            },
             onSwitch: (id: string) => {
               const target = this.panelList().find((item: ServiceEndpoint) => item.id === id)
               if (target) {
@@ -572,9 +690,20 @@ struct Index {
               }
             } })
         }, (s: ServiceEndpoint) => `${s.id}:${this.route.activeChannel}`)
+      } else if (this.phase === 'workbench') {
+        Workbench({ core: this.core(), nodeName: this.active().name, channel: this.route.activeChannel,
+          destination: this.destination, foreground: this.foreground, bottomInset: this.bottomInset,
+          networkTick: this.networkTick, backTick: this.backTick, onHome: () => {
+            this.phase = 'home'
+            this.checkCredential(this.core(), this.generation)
+          } })
       } else if (this.phase === 'home') {
         Home({ router: this.active(), routers: this.data.routers, core: this.core(), route: this.route,
           cards: this.cards, online: this.online, scanning: this.scanning, secured: this.secured,
+          foreground: this.foreground && !this.sheet, bottomInset: this.bottomInset,
+          onChannel: (value: string) => { this.refresh(false, value) },
+          onWorkbench: (dest: string) => { this.destination = dest; this.phase = 'workbench' },
+          onCredential: () => { this.checkCredential(this.core(), this.generation) },
           onScan: () => { if (!this.scanning) { this.refresh() } },
           onSettings: () => { this.phase = 'settings' }, onNode: (id: string) => { this.switchNode(id) },
           onAdd: () => this.edit(newRouter(), newService('', true)),
