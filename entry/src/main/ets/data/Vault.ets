@@ -1,7 +1,22 @@
 import { util } from '@kit.ArkTS'
 import { asset } from '@kit.AssetStoreKit'
 import { BusinessError } from '@kit.BasicServicesKit'
-import { Credential } from '../model/Types'
+import { AuthType, BasicPair, Credential, ServiceEndpoint } from '../model/Types'
+
+// Hold the queue through the whole read/modify/write, including migration. A
+// failed operation still rejects its caller but must not poison the next one.
+let pending: Promise<void> = Promise.resolve()
+
+function serialized<T>(operation: () => Promise<T>): Promise<T> {
+  const result = pending.then(operation)
+  pending = result.then(() => undefined, () => undefined)
+  return result
+}
+
+function validPair(pair: BasicPair, basic: boolean): boolean {
+  return !!pair && typeof pair.username === 'string' && !!pair.username.trim() &&
+    (!basic || !pair.username.includes(':')) && typeof pair.password === 'string' && !!pair.password
+}
 
 // A dedicated label lets us count and erase even orphaned credentials without
 // retrieving secrets or touching other assets owned by this application.
@@ -31,7 +46,7 @@ async function find(query: asset.AssetMap): Promise<asset.AssetMap[]> {
   }
 }
 
-export async function readCredential(id: string): Promise<Credential | undefined> {
+async function readRecord(id: string): Promise<Credential | undefined> {
   const query = credentialQuery(id)
   query.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL)
   const rows = await find(query)
@@ -45,7 +60,11 @@ export async function readCredential(id: string): Promise<Credential | undefined
   try {
     const value = JSON.parse(util.TextDecoder.create().decodeToString(bytes)) as Credential
     if (!value || typeof value.username !== 'string' || typeof value.password !== 'string' ||
-      typeof value.secret !== 'string' || typeof value.customLoginJs !== 'string') {
+      typeof value.secret !== 'string' || typeof value.customLoginJs !== 'string' ||
+      (value.managementVersion !== undefined && value.managementVersion !== 1) ||
+      (value.lanBasic !== undefined && !validPair(value.lanBasic, true)) ||
+      (value.wanBasic !== undefined && !validPair(value.wanBasic, true)) ||
+      (value.scriptLogin !== undefined && !validPair(value.scriptLogin, false))) {
       throw new Error('凭据格式错误')
     }
     return value
@@ -57,17 +76,120 @@ export async function readCredential(id: string): Promise<Credential | undefined
   }
 }
 
-export async function saveCredential(id: string, value: Credential): Promise<void> {
-  const attributes = credentialQuery(id)
+export async function readCredential(id: string): Promise<Credential | undefined> {
+  const value = await readRecord(id)
+  if (!value || value.managementVersion === undefined) {
+    return value
+  }
+  // The legacy Web script must never receive the saved management login.
+  return { username: value.scriptLogin?.username ?? '', password: value.scriptLogin?.password ?? '',
+    secret: value.secret, customLoginJs: value.customLoginJs }
+}
+
+async function writeRecord(id: string, value: Credential, mode: 'update' | 'create' | 'overwrite'): Promise<void> {
+  const query = credentialQuery(id)
+  const attributes: asset.AssetMap = mode === 'update' ? new Map<asset.Tag, asset.Value>() : query
   const bytes = util.TextEncoder.create().encodeInto(JSON.stringify(value))
   attributes.set(asset.Tag.SECRET, bytes)
-  attributes.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED)
-  attributes.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE)
   try {
-    await asset.add(attributes)
+    if (mode === 'update') {
+      await asset.update(query, attributes)
+    } else {
+      attributes.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED)
+      attributes.set(asset.Tag.CONFLICT_RESOLUTION, mode === 'create' ? asset.ConflictResolution.THROW_ERROR :
+        asset.ConflictResolution.OVERWRITE)
+      await asset.add(attributes)
+    }
   } finally {
     bytes.fill(0)
   }
+}
+
+export async function saveCredential(id: string, value: Credential): Promise<void> {
+  return serialized(() => writeRecord(id, value, 'overwrite'))
+}
+
+function normalizeManagement(value: Credential, auth: AuthType, lan: boolean, wan: boolean): void {
+  if (value.managementVersion === 1) {
+    return
+  }
+  // Only unversioned 1.0 records use authType to identify the original pair.
+  // Never infer a missing channel from another channel on subsequent reads.
+  if (value.lanBasic || value.wanBasic || value.scriptLogin) {
+    throw new Error('节点凭据版本缺失')
+  }
+  if (auth === 'basic_auth') {
+    if ((!lan && !wan) || !validPair(value, true)) {
+      throw new Error('原反代地址或凭据不完整')
+    }
+    if (lan) {
+      value.lanBasic = { username: value.username, password: value.password }
+    }
+    if (wan) {
+      value.wanBasic = { username: value.username, password: value.password }
+    }
+  } else if (auth === 'custom_js' && (value.username || value.password)) {
+    if (!validPair(value, false) || !value.customLoginJs.trim()) {
+      throw new Error('原网页脚本凭据不完整')
+    }
+    value.scriptLogin = { username: value.username, password: value.password }
+  } else if (auth !== 'luci_form' && (value.username || value.password)) {
+    throw new Error('无法识别原节点凭据用途')
+  }
+  if (auth !== 'luci_form') {
+    value.username = ''
+    value.password = ''
+  }
+  value.managementVersion = 1
+}
+
+// Capture the persisted endpoint before joining the queue. Editor drafts must
+// never supply the addresses used to split a legacy Basic account.
+async function management(service: ServiceEndpoint, login?: BasicPair, beforeCommit?: () => void): Promise<Credential | undefined> {
+  if (service.source !== 'core_luci') {
+    throw new Error('非节点管理服务')
+  }
+  const id = service.id
+  const auth = service.authType
+  const lan = !!service.lanUrl.trim()
+  const wan = !!service.wanUrl.trim()
+  return serialized(async (): Promise<Credential | undefined> => {
+    const value = await readRecord(id)
+    beforeCommit?.()
+    if (!value) {
+      if (!login) {
+        return undefined
+      }
+      const created: Credential = {
+        managementVersion: 1, username: login.username, password: login.password, secret: '', customLoginJs: ''
+      }
+      await writeRecord(id, created, 'create')
+      return created
+    }
+    const migrate = value.managementVersion === undefined && auth === 'basic_auth'
+    normalizeManagement(value, auth, lan, wan)
+    if (login) {
+      value.username = login.username
+      value.password = login.password
+    }
+    if (login || migrate) {
+      // Exactly one atomic replacement: no remove/add gap or half-migrated pair.
+      await writeRecord(id, value, 'update')
+    }
+    return value
+  })
+}
+
+export async function readManagement(service: ServiceEndpoint): Promise<Credential | undefined> {
+  return management(service)
+}
+
+export async function saveManagementLogin(service: ServiceEndpoint, username: string, password: string,
+  beforeCommit: () => void): Promise<void> {
+  if (!username.trim() || !password) {
+    throw new Error('管理账号和密码不能为空')
+  }
+  await management(service, { username, password }, beforeCommit)
 }
 
 async function erase(query: asset.AssetMap): Promise<void> {
@@ -81,11 +203,11 @@ async function erase(query: asset.AssetMap): Promise<void> {
 }
 
 export async function removeCredential(id: string): Promise<void> {
-  return erase(credentialQuery(id))
+  return serialized(() => erase(credentialQuery(id)))
 }
 
 export async function clearCredentials(): Promise<void> {
-  return erase(credentialGroup())
+  return serialized(() => erase(credentialGroup()))
 }
 
 export async function countCredentials(): Promise<number> {

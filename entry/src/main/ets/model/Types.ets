@@ -5,12 +5,20 @@ export type ServiceSource = 'core_luci' | 'auto_discovered' | 'custom'
 export type ThemeColorKey = 'blue' | 'green' | 'orange' | 'purple' | 'red'
 export type BuiltinType = 'luci' | 'mihomo' | 'lucky' | ''
 
-// Never attach this object to the persisted topology, even temporarily.
-export interface Credential {
+export interface BasicPair {
   username: string
   password: string
+}
+
+// Never attach this object to the persisted topology, even temporarily.
+// In versioned node records the top-level pair belongs exclusively to LuCI.
+export interface Credential extends BasicPair {
   secret: string
   customLoginJs: string
+  managementVersion?: number
+  lanBasic?: BasicPair
+  wanBasic?: BasicPair
+  scriptLogin?: BasicPair
 }
 
 export interface ServiceEndpoint {
@@ -23,6 +31,8 @@ export interface ServiceEndpoint {
   themeColor: ThemeColorKey
   lanUrl: string
   wanUrl: string
+  // Local consent for this exact management URL, never part of an exported topology.
+  confirmedWanHttpUrl?: string
   authType: AuthType
   trustSelfSignedCert: boolean
   pinned: boolean

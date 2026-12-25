@@ -13,7 +13,7 @@ export const TOPOLOGY_FIELDS: string[] = [
   'authType', 'pinned', 'sortOrder'
 ]
 const STATE_FIELDS: string[] = TOPOLOGY_FIELDS.concat([
-  'activeId', 'trustSelfSignedCert', 'settings', 'biometric', 'discovery', 'mihomo',
+  'activeId', 'trustSelfSignedCert', 'confirmedWanHttpUrl', 'settings', 'biometric', 'discovery', 'mihomo',
   'lucky', 'timeout', 'preferLan', 'theme', 'fullscreen'
 ])
 
