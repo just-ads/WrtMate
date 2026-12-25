@@ -88,21 +88,21 @@ export struct Settings {
   }
 
   @Builder
-  private choiceRow(label: string, selected: boolean, edit: (next: SettingsData) => void) {
+  private choiceRow(label: string, selected: () => boolean, edit: (next: SettingsData) => void) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: 12 }) {
         Text(label).fontSize(16).layoutWeight(1)
-          .fontColor(selected ? $r('app.color.action_text') : $r('app.color.ink'))
-          .fontWeight(selected ? FontWeight.Medium : FontWeight.Regular)
-        if (selected) {
+          .fontColor(selected() ? $r('app.color.action_text') : $r('app.color.ink'))
+          .fontWeight(selected() ? FontWeight.Medium : FontWeight.Regular)
+        if (selected()) {
           AppIcon(Icon.Check, 22, $r('app.color.brand'))
         }
       }.width('100%').constraintSize({ minHeight: 54 }).padding({ top: 10, bottom: 10 })
     }.width('100%').padding(0).backgroundColor(Color.Transparent)
-      .accessibilityText(selected ? `${label}，已选中` : label)
+      .accessibilityText(selected() ? `${label}，已选中` : label)
       .onClick(() => {
         this.showChoices = false
-        if (!selected) {
+        if (!selected()) {
           this.change(edit)
         }
       })
@@ -131,7 +131,7 @@ export struct Settings {
             if (index > 0) {
               this.rule()
             }
-            this.choiceRow(ms === 500 ? '500 ms（默认）' : `${ms} ms`, this.state.settings.timeout === ms,
+            this.choiceRow(ms === 500 ? '500 ms（默认）' : `${ms} ms`, () => this.state.settings.timeout === ms,
               (next: SettingsData) => { next.timeout = ms })
           })
         } else {
@@ -139,7 +139,7 @@ export struct Settings {
             if (index > 0) {
               this.rule()
             }
-            this.choiceRow(this.themeName(theme), this.state.settings.theme === theme,
+            this.choiceRow(this.themeName(theme), () => this.state.settings.theme === theme,
               (next: SettingsData) => { next.theme = theme })
           })
         }
@@ -269,10 +269,11 @@ export struct Settings {
   }
 
   @Builder
-  private action(title: string, detail: string, run: () => void, destructive: boolean = false) {
+  private action(title: string, detail: string | (() => string), run: () => void, destructive: boolean = false) {
     Row({ space: 8 }) {
       Text(title).fontSize(15).fontColor(destructive ? DANGER : $r('app.color.ink')).layoutWeight(1)
-      Text(detail).fontSize(14).fontColor($r('app.color.action_text')).fontWeight(FontWeight.Medium)
+      Text(typeof detail === 'string' ? detail : detail())
+        .fontSize(14).fontColor($r('app.color.action_text')).fontWeight(FontWeight.Medium)
       AppIcon(Icon.ChevronRight, 22, $r('app.color.muted'))
     }.width('100%').constraintSize({ minHeight: 50 }).onClick(run)
   }
@@ -319,7 +320,7 @@ export struct Settings {
           this.change((next: SettingsData) => { next.lucky = value })
         }, this.state.settings.discovery)
         this.rule()
-        this.action('内网探测超时阈值', `${this.state.settings.timeout} ms`, () => this.openChoices('timeout'))
+        this.action('内网探测超时阈值', () => `${this.state.settings.timeout} ms`, () => this.openChoices('timeout'))
         this.rule()
         this.toggle('Wi-Fi 下优先使用内网', this.state.settings.preferLan, (value: boolean) => {
           this.change((next: SettingsData) => { next.preferLan = value })
@@ -333,7 +334,7 @@ export struct Settings {
     Column() {
       this.heading('外观与容器')
       Column() {
-        this.action('主题外观', this.themeName(this.state.settings.theme), () => this.openChoices('theme'))
+        this.action('主题外观', () => this.themeName(this.state.settings.theme), () => this.openChoices('theme'))
         this.rule()
         this.toggle('默认进入纯净全屏', this.state.settings.fullscreen, (value: boolean) => {
           this.change((next: SettingsData) => { next.fullscreen = value })
