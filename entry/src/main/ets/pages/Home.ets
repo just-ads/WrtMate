@@ -325,11 +325,11 @@ export struct Home {
     .backgroundColor($r('app.color.surface')).margin({ top: 30 })
   }
 
-  build() {
+  @Builder
+  private scrollArea() {
     Stack({ alignContent: Alignment.Top }) {
       Scroll(this.scroll) {
         Column() {
-          this.bar()
           if (this.router.id) {
             this.hero()
             this.quick()
@@ -352,6 +352,15 @@ export struct Home {
             .hitTestBehavior(HitTestMode.Transparent)
         }.width('100%').constraintSize({ maxWidth: 680 }).height('100%').hitTestBehavior(HitTestMode.Transparent)
       }
+    }.width('100%').layoutWeight(1)
+  }
+
+  build() {
+    Column() {
+      Column() {
+        this.bar()
+      }.width('100%').constraintSize({ maxWidth: 680 }).padding({ left: 16, right: 16 })
+      this.scrollArea()
     }.width('100%').height('100%')
   }
 }
