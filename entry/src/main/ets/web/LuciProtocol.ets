@@ -14,6 +14,30 @@ export const SESSION_EXPIRED = 'LuCI 管理会话已过期'
 export const WEB_ONLY = '此固件不支持标准 LuCI 表单，请通过网页手动登录'
 export const LUCI_PATH = '/cgi-bin/luci/'
 
+export function managementUrl(origin: string, href: string): boolean {
+  // Check the original spelling before URL parsing can collapse dot segments or empty userinfo.
+  const parts = /^(https?:\/\/[^/?#@%]+)(\/[^?#]*)/i.exec(href)
+  if (!parts || /[\\\s\x00-\x1f\x7f]/.test(href)) {
+    return false
+  }
+  const authority = parts[1].toLowerCase()
+  const defaultPort = origin.startsWith('https:') ? ':443' : ':80'
+  if (authority !== origin && authority !== origin + defaultPort) {
+    return false
+  }
+  const path = parts[2]
+  if (path.includes('%') || path.includes('//') || /\/\.{1,2}(?:\/|;|$)/.test(path) ||
+    (path !== LUCI_PATH.slice(0, -1) && !path.startsWith(LUCI_PATH))) {
+    return false
+  }
+  try {
+    const target = url.URL.parseURL(href)
+    return target.origin === origin && !target.username && !target.password && target.pathname === path
+  } catch {
+    return false // Reject malformed management URLs.
+  }
+}
+
 export function headerValues(headers: rcp.ResponseHeaders, name: string): string[] {
   const result: string[] = []
   for (const key of Object.keys(headers)) {

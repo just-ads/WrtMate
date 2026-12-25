@@ -3,8 +3,7 @@ import { BusinessError } from '@kit.BasicServicesKit'
 import { rcp } from '@kit.RemoteCommunicationKit'
 import { BasicPair, Credential } from '../model/Types'
 import { authTrace, traceCode } from './AuthTrace'
-import { allowedRequest, managementUrl } from './WebSessionBridge'
-import { covers, headerValues, loginRequired, LUCI_PATH, LuciSession, parseLuciContext, responseSession,
+import { covers, headerValues, loginRequired, LUCI_PATH, LuciSession, managementUrl, parseLuciContext, responseSession,
   rpcResult, standardForm, validCookie, WEB_ONLY } from './LuciProtocol'
 
 export { LuciSession, parseLuciContext, responseSession, SESSION_EXPIRED, WEB_ONLY } from './LuciProtocol'
@@ -66,6 +65,10 @@ export class LuciTransport {
     this.invalidated = invalidated
   }
 
+  hasBasicAuth(): boolean {
+    return !this.cancelled && this.ready && this.authorization.length > 0
+  }
+
   cancel(): void {
     this.cancelled = true
     this.ready = false
@@ -73,11 +76,27 @@ export class LuciTransport {
     this.active.forEach((request: rcp.Session) => request.cancel())
   }
 
+  private statusUrl(href: string): boolean {
+    return href === `${this.entry}istore/system/status/` || href === `${this.entry}admin/services/openclash/status` ||
+      href === `${this.entry}admin/services/openclash/dashboard_type`
+  }
+
+  async readStatus(href: string, session: LuciSession): Promise<rcp.Response> {
+    this.checkReady()
+    if (!this.statusUrl(href)) {
+      throw new Error('状态查询超出核准范围')
+    }
+    return this.send(href, 'GET', '', undefined, session)
+  }
+
   // One RCP session per exchange: no cookie repository, HTTP authentication handler,
   // redirects, or repeat submission. The security policy applies to every connection.
-  private async send(href: string, method: string, contentType: string = '', body?: string | ArrayBuffer,
+  private async send(href: string, method: string, contentType: string = '', body?: string,
     cookie?: LuciSession, authorization: string = this.authorization): Promise<rcp.Response> {
-    if (this.cancelled || !allowedRequest(this.origin, href, method) || /[\x00-\x1f\x7f]/.test(contentType)) {
+    const luci = (href === this.entry && (method === 'GET' || method === 'POST')) ||
+      (method === 'GET' && (href === `${this.entry}admin/logout` || this.statusUrl(href)))
+    const rpc = href === `${this.origin}/ubus/` && method === 'POST'
+    if (this.cancelled || (!luci && !rpc) || /[\x00-\x1f\x7f]/.test(contentType)) {
       throw new Error('管理请求已取消或超出核准范围')
     }
     const headers: rcp.RequestHeaders = { 'cache-control': 'no-store', 'accept-encoding': 'identity' }
@@ -87,7 +106,7 @@ export class LuciTransport {
     if (contentType) {
       headers['content-type'] = contentType
     }
-    if (cookie && managementUrl(this.origin, href)) {
+    if (cookie && luci) {
       if (!validCookie(cookie, this.origin.startsWith('https:'))) {
         throw new Error('LuCI 会话作用域不匹配')
       }
@@ -103,7 +122,7 @@ export class LuciTransport {
       } })
       this.active.add(request)
       const response = await request.fetch(new rcp.Request(href, method, headers, body))
-      if (managementUrl(this.origin, href)) {
+      if (luci) {
         authTrace(`luci post=${method === 'POST'} sessionSent=${!!headers.cookie} http=${response.statusCode}`)
       }
       if (this.cancelled) {
@@ -219,12 +238,6 @@ export class LuciTransport {
     }
     const next = responseSession(page, this.entry, credential.username)
     return parseLuciContext(document, next ?? cookie)
-  }
-
-  async web(href: string, method: string, contentType: string, body: ArrayBuffer | undefined,
-    session: LuciSession | undefined): Promise<rcp.Response> {
-    this.checkReady()
-    return this.send(href, method, contentType, body, session)
   }
 
   async rpc(session: LuciSession, object: string, method: string, params: Object): Promise<Object> {

@@ -1,13 +1,12 @@
-import { url } from '@kit.ArkTS'
 import { rcp } from '@kit.RemoteCommunicationKit'
-import { Credential, ServiceEndpoint } from '../model/Types'
+import { BasicPair, Credential, ServiceEndpoint } from '../model/Types'
 import { readManagement, saveManagementLogin } from '../data/Vault'
 import { eraseSession, loginBlocked, readSession, setLoginBlocked, StoredSession, storeSession } from '../data/SessionVault'
 import { targetUrl } from './AuthEngine'
 import { ManagementTrust, PinInfo } from './ManagementTrust'
-import { LOGIN_REJECTED, LuciSession, LuciTransport, parseLuciContext, responseSession, SESSION_EXPIRED, WEB_ONLY } from './LuciTransport'
-import { allowedRequest, managementUrl } from './WebSessionBridge'
-import { loginRequired, validCookie } from './LuciProtocol'
+import { LOGIN_REJECTED, LuciSession, LuciTransport, SESSION_EXPIRED, WEB_ONLY } from './LuciTransport'
+import { loginRequired, managementUrl, validCookie } from './LuciProtocol'
+import { clearLuciCookies, startLuciWeb, webLoginCookie } from './LuciWebCookie'
 import { authTrace } from './AuthTrace'
 
 export type ManagementState = 'login' | 'manual' | 'verify' | 'ready' | 'webOnly'
@@ -63,6 +62,7 @@ export class ManagementAccess {
   private closed: boolean = false
   private foreground: boolean = true
   private fallback: boolean = false
+  private webOpen: boolean = false
   private explicitOnly: Set<string>
   private observer?: (reload: boolean, message: string) => void
 
@@ -163,6 +163,7 @@ export class ManagementAccess {
 
   private reset(loggingOut: boolean = false): void {
     this.generation++
+    this.closeWeb()
     this.cancelRestore()
     if (!loggingOut) {
       this.trust.cancel()
@@ -560,58 +561,105 @@ export class ManagementAccess {
     }
   }
 
-  async web(href: string, method: string, type: string, body?: ArrayBuffer): Promise<rcp.Response> {
+  async readStatus(href: string): Promise<rcp.Response> {
     const token = this.generation
     this.check(token)
     const client = this.client
     const current = this.session
-    if (!client || this.renewal || (!current && !this.fallback) || !allowedRequest(this.origin, href, method)) {
+    if (!client || !current || this.renewal) {
       throw new Error(CANCELLED)
     }
-    const path = url.URL.parseURL(href).pathname
-    if (/\/admin\/logout\/?$/.test(path)) {
-      await this.logout()
-      throw new Error(CANCELLED)
-    }
-    const response = await client.web(href, method, type, body, current)
+    const response = await client.readStatus(href, current)
     this.check(token)
     if (current !== this.session) {
       throw new Error(CANCELLED)
     }
-    if (current && managementUrl(this.origin, href) && loginRequired(response)) {
-      authTrace('web login-required')
+    if (loginRequired(response)) {
       await this.renew(current)
-      // The observer replaces the document with a clean GET, never resubmits a form.
       throw new Error(CANCELLED)
-    }
-    if (this.awaitingConfirmation && current && href === this.page && response.statusCode === 200) {
-      this.awaitingConfirmation = false
-    }
-    if (this.fallback && managementUrl(this.origin, href)) {
-      const cookie = responseSession(response, this.entry, '')
-      if (cookie && !current) {
-        this.session = cookie
-        if (response.statusCode >= 300) {
-          this.observer?.(true, '')
-          throw new Error(CANCELLED)
-        }
-      }
-      if (this.session && response.statusCode === 200 && !this.session.csrf &&
-        /^text\/html/i.test(String(response.headers['content-type']))) {
-        const html = response.toString()
-        if (html) {
-          this.session = parseLuciContext(html, this.session)
-          if (this.session.csrf) {
-            this.fallback = false
-            this.explicitOnly.delete(this.service.routerId)
-          }
-        }
-      }
     }
     return response
   }
 
-  async logout(): Promise<void> {
+  openWeb(): void {
+    this.check(this.generation)
+    if (!this.client || this.renewal || (!this.session && !this.fallback)) {
+      throw new Error(CANCELLED)
+    }
+    this.webOpen = true
+    try {
+      startLuciWeb(this.origin, this.session)
+    } catch {
+      this.closeWeb()
+      throw new Error('无法初始化 LuCI 会话 Cookie')
+    }
+  }
+
+  closeWeb(): void {
+    if (this.webOpen) {
+      this.webOpen = false
+      try {
+        clearLuciCookies(this.origin)
+      } catch {
+        console.warn('无法清除 LuCI 隐私模式 Cookie')
+      }
+    }
+  }
+
+  async allowWebCertificate(event: SslErrorEvent): Promise<boolean> {
+    const token = this.generation
+    return this.webOpen && await this.trust.allowWebCertificate(event) && this.webOpen && token === this.generation
+  }
+
+  async webBasic(): Promise<BasicPair | undefined> {
+    const token = this.generation
+    this.check(token)
+    if (!this.webOpen || !this.client?.hasBasicAuth()) {
+      return undefined
+    }
+    const value = await readManagement(this.service)
+    this.check(token)
+    return this.channel === 'lan' ? value?.lanBasic : value?.wanBasic
+  }
+
+  async webExpired(): Promise<void> {
+    if (this.webOpen && this.foreground && this.session) {
+      await this.renew(this.session)
+    }
+  }
+
+  async webLoaded(loginForm: boolean, active: () => boolean): Promise<void> {
+    const client = this.client
+    const token = this.generation
+    if (!this.webOpen || !this.foreground || !client || this.renewal) {
+      return
+    }
+    const current = this.session
+    if (current && !loginForm && !this.awaitingConfirmation) {
+      return
+    }
+    // A DOM form alone isn't proof of expiry. Recheck the fixed endpoint without
+    // submitting credentials. Likewise never use a web-only cookie directly for RPC.
+    const cookie = current ?? (this.fallback && !loginForm ? webLoginCookie(this.origin) : undefined)
+    if (!cookie) {
+      return
+    }
+    const verified = await client.restore(cookie)
+    if (!active() || !this.webOpen || token !== this.generation || current !== this.session || this.renewal) {
+      return
+    }
+    if (current && !verified) {
+      await this.renew(current)
+    } else if (current && verified) {
+      this.awaitingConfirmation = false
+    } else if (!current && verified) {
+      this.session = verified
+      this.fallback = false
+      this.explicitOnly.delete(this.service.routerId)
+    }
+  }
+
+  async logout(browserHandled: boolean = false): Promise<void> {
     if (this.closed) {
       return
     }
@@ -619,7 +667,7 @@ export class ManagementAccess {
     const current = this.session
     const blocked = this.blockLogin()
     this.client = undefined
-    this.reset(!!client && !!current)
+    this.reset(!browserHandled && !!client && !!current)
     const token = this.generation
     this.observer?.(false, '已退出管理登录')
     try {
@@ -630,7 +678,7 @@ export class ManagementAccess {
     }
     if (client) {
       try {
-        if (current) {
+        if (current && !browserHandled) {
           await client.logout(current)
         }
       } catch {

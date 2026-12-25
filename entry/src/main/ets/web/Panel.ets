@@ -16,7 +16,7 @@ import { management, ManagementAccess, AuthStep, WAN_HTTP_UNCONFIRMED } from './
 import { authTrace } from './AuthTrace'
 import { PinInfo } from './ManagementTrust'
 import { ManagementSheet } from './ManagementSheet'
-import { installBridge, managementUrl } from './WebSessionBridge'
+import { managementUrl } from './LuciProtocol'
 
 const FAILURE = '自动登录失败，请检查凭据或手动登录'
 const AUTH_REQUIRED = '已连接，需要认证'
@@ -107,6 +107,9 @@ export struct WebPanel {
   private access?: ManagementAccess
   private explicit: boolean = false
   private legacyScript: boolean = false
+  private webLogout: boolean = false
+  private proxyPending: boolean = false
+  private proxyAttempted: boolean = false
   private controller: webview.WebviewController = new webview.WebviewController()
   private origin: string = ''
   private attached: boolean = false
@@ -328,6 +331,10 @@ export struct WebPanel {
 
   private detachManagement(): void {
     this.access?.observe(undefined)
+    if (this.webLogout) {
+      this.finishWebLogout(false)
+    }
+    this.access?.closeWeb()
     this.access?.cancelLogin()
     this.access = undefined
     this.loginSheet = false
@@ -335,9 +342,13 @@ export struct WebPanel {
     this.authError = ''
     this.pin = undefined
     this.legacyScript = false
+    this.proxyPending = false
+    this.proxyAttempted = false
   }
 
   private suspend(message: string): void {
+    this.access?.closeWeb()
+    this.webLogout = false
     this.pendingOpen = undefined
     this.checkTimer.cancel()
     this.setLoginMask(false)
@@ -379,6 +390,8 @@ export struct WebPanel {
         if (result.message) {
           this.toast(result.message)
         }
+        this.access.openWeb()
+        this.proxyPending = true
         this.controller.loadUrl(this.access.page)
       }
     } catch (error) {
@@ -401,13 +414,6 @@ export struct WebPanel {
     authTrace('panel attach')
     this.access = access
     this.origin = access.origin
-    installBridge(this.controller, access.origin,
-      (href, method, type, body) => access.web(href, method, type, body),
-      () => foreground.active && this.active(key), (message: string) => {
-        if (this.active(key)) {
-          this.suspend(message)
-        }
-      })
     this.attached = true
     access.observe((reload: boolean, message: string) => {
       authTrace(`panel auth event reload=${reload}`)
@@ -515,11 +521,19 @@ export struct WebPanel {
       return true
     }
     const value = request.getRequestUrl()
+    if (this.service.source === 'core_luci') {
+      if (request.isMainFrame()) {
+        if (value !== this.access?.page || request.isRedirect()) {
+          this.proxyPending = false
+        }
+        this.observeLogout(value)
+      }
+      return false
+    }
     if (value === 'about:blank' && this.firstPage) {
       return false
     }
-    if (sameOrigin(this.origin, value) && (this.service.source !== 'core_luci' || !request.isMainFrame() ||
-      managementUrl(this.origin, value))) {
+    if (sameOrigin(this.origin, value)) {
       return false
     }
     if (request.isMainFrame()) {
@@ -529,7 +543,11 @@ export struct WebPanel {
     return true
   }
 
-  private ssl(key: number, event: SslErrorEvent): void {
+  private async ssl(key: number, event: SslErrorEvent): Promise<void> {
+    if (this.active(key) && this.access && await this.access.allowWebCertificate(event) && this.active(key)) {
+      event.handler.handleConfirm()
+      return
+    }
     if (this.service.source !== 'core_luci' && this.active(key) && this.service.trustSelfSignedCert && !event.isFatalError &&
       event.error === SslError.Untrusted && this.origin.startsWith('https://') &&
       sameOrigin(this.origin, event.url)) {
@@ -543,8 +561,44 @@ export struct WebPanel {
     }
   }
 
+  private async proxyBasic(key: number, event: OnHttpAuthRequestEvent): Promise<void> {
+    const access = this.access
+    const target = targetUrl(this.service, this.activeChannel)
+    const page = this.controller.getUrl()
+    // ArkWeb supplies host/realm, not a trustworthy subresource URL. Only answer
+    // the initial challenge after native authentication at this exact endpoint.
+    const host = event.host.toLowerCase()
+    if (!access || !this.proxyPending || !this.firstPage || this.proxyAttempted ||
+      (host !== target.host.toLowerCase() && host !== target.hostname.toLowerCase() && !sameOrigin(this.origin, event.host)) ||
+      (page && page !== 'about:blank' && page !== access.page)) {
+      event.handler.cancel()
+      return
+    }
+    this.proxyAttempted = true
+    try {
+      const pair = await access.webBasic()
+      if (!pair || !this.active(key) || this.access !== access || !this.proxyPending || !this.firstPage || !foreground.active ||
+        this.controller.getUrl() !== page) {
+        event.handler.cancel()
+        return
+      }
+      if (!event.handler.confirm(pair.username, pair.password)) {
+        this.error = BASIC_REJECTED
+      }
+    } catch {
+      event.handler.cancel()
+      if (this.active(key)) {
+        this.error = AUTH_REQUIRED
+      }
+    }
+  }
+
   private async basic(key: number, event: OnHttpAuthRequestEvent): Promise<void> {
-    if (this.service.source === 'core_luci' || !this.active(key) || this.service.authType !== 'basic_auth' || !this.origin) {
+    if (this.active(key) && this.service.source === 'core_luci') {
+      await this.proxyBasic(key, event)
+      return
+    }
+    if (!this.active(key) || this.service.authType !== 'basic_auth' || !this.origin) {
       event.handler.cancel()
       return
     }
@@ -707,12 +761,30 @@ export struct WebPanel {
     }
   }
 
+  private observeLogout(page: string): void {
+    if (this.access && managementUrl(this.origin, page) && /\/admin\/logout\/?$/.test(page.split(/[?#]/)[0])) {
+      this.webLogout = true
+    }
+  }
+
+  private finishWebLogout(success: boolean): void {
+    this.webLogout = false
+    this.access?.logout(true).catch((error: Error) => this.toast(error.message))
+    if (!success) {
+      this.toast('已在本地退出，服务端注销结果未确认')
+    }
+  }
+
   private begin(key: number, page: string): void {
     if (!this.active(key) || !page || page === 'about:blank') {
       return
     }
     this.checkTimer.cancel()
     this.documentId++
+    if (this.service.source === 'core_luci') {
+      this.observeLogout(page)
+      return
+    }
     if (!sameOrigin(this.origin, page)) {
       this.controller.stop()
       this.setLoginMask(false)
@@ -721,7 +793,17 @@ export struct WebPanel {
   }
 
   private async end(key: number, page: string): Promise<void> {
-    if (!this.active(key) || !sameOrigin(this.origin, page)) {
+    if (!this.active(key) || !page || page === 'about:blank') {
+      return
+    }
+    if (this.webLogout) {
+      this.finishWebLogout(true)
+      return
+    }
+    if (!sameOrigin(this.origin, page)) {
+      if (this.service.source === 'core_luci') {
+        this.firstPage = false
+      }
       return
     }
     this.basicCredential = undefined
@@ -733,6 +815,25 @@ export struct WebPanel {
     if (this.firstPage) {
       this.firstPage = false
       this.controller.clearHistory()
+    }
+    if (this.access) {
+      if (!managementUrl(this.origin, page)) {
+        return
+      }
+      try {
+        const login = await this.controller.runJavaScript(detectLogin(this.origin, true))
+        if (!this.current(key, doc)) {
+          return
+        }
+        await this.access.webLoaded(login === 'true', () => this.current(key, doc))
+      } catch {
+        if (this.current(key, doc)) {
+          this.toast('无法核验 LuCI 网页会话')
+        }
+      }
+      if (!this.current(key, doc)) {
+        return
+      }
     }
     if (this.service.builtinType === 'luci' || this.service.authType === 'luci_form') {
       try {
@@ -935,6 +1036,11 @@ export struct WebPanel {
         return true
       })
       .onPageBegin((event) => this.begin(key, event.url))
+      .onNavigationEntryCommitted((event) => {
+        if (this.active(key) && this.proxyPending && event.isMainFrame && event.url !== 'about:blank') {
+          this.proxyPending = false
+        }
+      })
       .onPageEnd((event) => { this.end(key, event.url) })
       .onProgressChange((event) => {
         if (this.active(key)) {
@@ -942,7 +1048,27 @@ export struct WebPanel {
         }
       })
       .onHttpErrorReceive((event) => {
-        if (this.service.source === 'core_luci' || !this.active(key) || this.service.authType !== 'basic_auth' || this.error ||
+        if (!this.active(key)) {
+          return
+        }
+        if (this.service.source === 'core_luci') {
+          const status = event.response.getResponseCode()
+          if (this.webLogout && event.request.isMainFrame()) {
+            this.finishWebLogout(false)
+          } else if (status === 403 && managementUrl(this.origin, event.request.getRequestUrl()) &&
+            event.response.getResponseHeader().some((header: Header) =>
+              header.headerKey.toLowerCase() === 'x-luci-login-required' && /^(yes|true|1)$/i.test(header.headerValue.trim()))) {
+            this.access?.webExpired().catch(() => {
+              if (this.active(key)) {
+                this.suspend('会话已过期，请重新登录')
+              }
+            })
+          } else if (status === 401 && event.request.isMainFrame() && sameOrigin(this.origin, event.request.getRequestUrl())) {
+            this.error = this.proxyAttempted ? BASIC_REJECTED : AUTH_REQUIRED
+          }
+          return
+        }
+        if (this.service.authType !== 'basic_auth' || this.error ||
           !event.request.isMainFrame() || !sameOrigin(this.origin, event.request.getRequestUrl())) {
           return
         }
@@ -955,6 +1081,10 @@ export struct WebPanel {
       })
       .onErrorReceive((event) => {
         if (this.service.source === 'core_luci' && event.request.isMainFrame()) {
+          if (this.active(key) && this.webLogout && event.error.getErrorCode() !== WebNetErrorList.ERR_ABORTED) {
+            this.finishWebLogout(false)
+            return
+          }
           authTrace(`panel main error=${event.error.getErrorCode()} active=${this.active(key)} existingError=${!!this.error}`)
         }
         if (this.active(key) && event.request.isMainFrame() && !this.error &&

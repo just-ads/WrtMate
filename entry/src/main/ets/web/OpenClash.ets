@@ -28,7 +28,7 @@ async function query(origin: string, action: 'dashboard_type' | 'status', reques
       return undefined
     }
     const address = `${origin}/cgi-bin/luci/admin/services/openclash/${action}`
-    const response = await access.web(address, 'GET', '')
+    const response = await access.readStatus(address)
     if (requests.cancelled || !active() || response.statusCode !== 200) {
       return undefined
     }

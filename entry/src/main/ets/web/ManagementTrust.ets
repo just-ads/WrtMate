@@ -5,6 +5,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit'
 import { cert } from '@kit.DeviceCertificateKit'
 import { networkSecurity } from '@kit.NetworkKit'
 import { rcp } from '@kit.RemoteCommunicationKit'
+import { sameOrigin } from './AuthEngine'
 import { LUCI_PATH } from './LuciProtocol'
 
 export interface PinInfo {
@@ -399,6 +400,39 @@ export class ManagementTrust {
     revisions.set(this.key, ++this.revision)
     this.previous = expected
     this.approved = expected
+  }
+
+  async allowWebCertificate(event: SslErrorEvent): Promise<boolean> {
+    const attempt = this.attempt
+    const expected = this.approved
+    try {
+      this.check(attempt)
+      if (!this.lan || !expected || !this.origin.startsWith('https://') || event.isFatalError !== false ||
+        event.error !== SslError.Untrusted || !sameOrigin(this.origin, event.url) ||
+        (event.originalUrl && !sameOrigin(this.origin, event.originalUrl)) || deviceInfo.sdkApiVersion < 20) {
+        return false
+      }
+      // Only the certificate from this ArkWeb handshake can authorize an exception.
+      const chain = event.certChainData
+      if (!chain || chain.length !== 1 || !chain[0].length) {
+        return false
+      }
+      const der = chain[0].slice()
+      if (fingerprint(digest(der)) !== expected) {
+        return false
+      }
+      const leaf = await cert.createX509Cert({ encodingFormat: cert.EncodingFormat.FORMAT_DER, data: der })
+      if (!selfIssued(leaf)) {
+        return false
+      }
+      checkServerLeaf(leaf, this.host)
+      await checkSelfSigned(leaf, der)
+      this.check(attempt)
+      return this.approved === expected
+    } catch (error) {
+      // Invalid DER, failed validation and revoked approvals all require cancellation.
+      return false
+    }
   }
 
   security(): rcp.SecurityConfiguration {
