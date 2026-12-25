@@ -1,12 +1,44 @@
 import { systemDateTime } from '@kit.BasicServicesKit'
 import { readNeighbors } from '../devices/Neighbors'
-import { isRpcUnavailable, rpcMessage } from '../web/LuciProtocol'
+import { isRpcUnavailable, rpcMessage, RPC_UNSUPPORTED } from '../web/LuciProtocol'
 import { ManagementAccess } from '../web/OpenWrtAuthManager'
 
 type Fields = Record<string, Object>
 const EMPTY: Fields = {}
 const WAIT = '等待采样'
 const BASELINE = '等待差值'
+const UNSUPPORTED_ROUNDS = 3
+const RETRY_MS = 30000
+
+enum CpuSource {
+  IStore,
+  ProcStat,
+  Luci
+}
+
+// Only a confirmed capability miss returns undefined. Errors and valid samples reset the streak.
+class MetricProbe {
+  private misses: number = 0
+  private retryAt: number = 0
+
+  async sample(last: MetricProbe | undefined, collect: () => Promise<string | undefined>): Promise<string> {
+    if (last && last.retryAt > monotonicMs()) {
+      this.misses = last.misses
+      this.retryAt = last.retryAt
+      return RPC_UNSUPPORTED
+    }
+    const value = await collect()
+    if (value !== undefined) {
+      return value
+    }
+    this.misses = (last ? last.misses : 0) + 1
+    if (this.misses < UNSUPPORTED_ROUNDS) {
+      return WAIT
+    }
+    this.retryAt = monotonicMs() + RETRY_MS
+    return RPC_UNSUPPORTED
+  }
+}
 
 export class StorageUsage {
   value: string
@@ -52,11 +84,14 @@ export class Sample {
   upMbps: number = -1
   time: number = 0
   ticks: number[] = []
-  useLuciCpu: boolean = false
+  cpuSource: CpuSource = CpuSource.IStore
+  cpuProbe: MetricProbe = new MetricProbe()
+  temperatureProbe: MetricProbe = new MetricProbe()
   link: string = ''
   seconds: number = -1
   rx: number = -1
   tx: number = -1
+  counterSource: string = ''
 }
 
 export function monotonicMs(): number {
@@ -163,77 +198,140 @@ async function systemInfo(access: ManagementAccess, s: Sample, summary: boolean,
   }
 }
 
-async function luciCpu(access: ManagementAccess, s: Sample): Promise<void> {
-  const result = await read(access.rpc('luci', 'getCPUUsage', EMPTY))
-  const raw = result.data['cpuusage']
+function cpuPercent(raw: Object): string {
   const match = /^(\d+(?:\.\d+)?)\s*%?$/.exec(text(raw))
   const percent = typeof raw === 'number' ? raw : match ? Number(match[1]) : NaN
-  if (!Number.isFinite(percent) || percent < 0 || percent > 100) {
-    s.cpu = missing(result.error || '固件未返回有效 CPU 使用率')
-    return
-  }
-  s.cpu = `${percent.toFixed(1)}%`
-  s.useLuciCpu = true
+  return Number.isFinite(percent) && percent >= 0 && percent <= 100 ? `${percent.toFixed(1)}%` : ''
 }
 
-async function cpu(access: ManagementAccess, s: Sample, last: Sample | undefined, live: () => boolean): Promise<void> {
-  // Keep a working RPC source for this sampling run only; resume rechecks /proc/stat.
-  if (last?.useLuciCpu) {
-    return luciCpu(access, s)
+function metricError(reply: Reply): string | undefined {
+  if (reply.unavailable) {
+    return undefined
   }
-  const params: ReadPath = { path: '/proc/stat' }
-  let result: Fields
-  try {
-    result = await access.rpc('file', 'read', params) as Fields
-  } catch (error) {
-    if (isRpcUnavailable(error as Error) && live()) {
-      return luciCpu(access, s)
-    }
-    s.cpu = missing((error as Error).message)
-    return
+  // An HTTP-level refusal says nothing about the individual RPC method.
+  return missing(reply.error === RPC_UNSUPPORTED ? '管理接口拒绝请求或不可用' : reply.error)
+}
+
+async function iStoreCpu(access: ManagementAccess): Promise<string | undefined> {
+  const response = await access.readStatus(`${access.entry}istore/system/status/`)
+  const code = response.statusCode
+  if (code === 403 || code === 404 || code === 405 || code === 501) {
+    return undefined
   }
-  const fields = text(result['data']).split('\n')[0].split(/\s+/)
+  if (code !== 200) {
+    throw new Error(`状态接口响应异常 (HTTP ${code})`)
+  }
+  // Unknown LuCI routes may return HTML with status 200; toJSON then returns null.
+  const reply = response.toJSON() as Fields | null
+  const result = reply?.['result'] as Fields
+  return result ? cpuPercent(result['cpuUsage']) : ''
+}
+
+async function luciCpu(access: ManagementAccess, s: Sample): Promise<string | undefined> {
+  const result = await read(access.rpc('luci', 'getCPUUsage', EMPTY))
+  if (result.error) {
+    return metricError(result)
+  }
+  const value = cpuPercent(result.data['cpuusage'])
+  if (value) {
+    s.cpuSource = CpuSource.Luci
+  }
+  return value || missing('固件未返回有效 CPU 使用率')
+}
+
+async function procCpu(access: ManagementAccess, s: Sample, last: Sample | undefined): Promise<string | undefined> {
+  const result = await file(access, '/proc/stat')
+  if (result.error) {
+    return metricError(result)
+  }
+  const fields = text(result.data['data']).split('\n')[0].split(/\s+/)
   // guest and guest_nice are already included in user and nice.
   const ticks = fields.slice(1, 9).map((v: string) => /^\d+$/.test(v) ? count(Number(v)) : -1)
   if (fields[0] !== 'cpu' || ticks.length < 4 || ticks.some((n: number) => n < 0)) {
-    s.cpu = missing('无法读取 CPU 时间')
-    return
+    return missing('无法读取 CPU 时间')
   }
+  s.cpuSource = CpuSource.ProcStat
   s.ticks = ticks
-  s.cpu = BASELINE
   if (!last || ticks.length !== last.ticks.length) {
-    return
+    return BASELINE
   }
   let total = 0
   let idle = 0
   for (let i = 0; i < ticks.length; i++) {
     const delta = ticks[i] - last.ticks[i]
     if (delta < 0) {
-      return
+      return BASELINE
     }
     total += delta
     if (i === 3 || i === 4) {
       idle += delta
     }
   }
-  if (total > 0) {
-    s.cpu = `${((total - idle) * 100 / total).toFixed(1)}%`
-  }
+  return total > 0 ? `${((total - idle) * 100 / total).toFixed(1)}%` : BASELINE
 }
 
-async function temperature(access: ManagementAccess, s: Sample): Promise<void> {
+async function cpu(access: ManagementAccess, s: Sample, last: Sample | undefined,
+  live: () => boolean): Promise<string | undefined> {
+  const sources = [CpuSource.IStore, CpuSource.ProcStat, CpuSource.Luci]
+  if (last && last.cpuSource !== CpuSource.IStore) {
+    sources.splice(sources.indexOf(last.cpuSource), 1)
+    sources.unshift(last.cpuSource)
+  }
+  let invalidNative = false
+  for (const source of sources) {
+    if (!live()) {
+      return WAIT
+    }
+    let value: string | undefined
+    if (source === CpuSource.IStore) {
+      try {
+        value = await iStoreCpu(access)
+      } catch (error) {
+        return missing((error as Error).message)
+      }
+      invalidNative = value === ''
+    } else if (source === CpuSource.ProcStat) {
+      value = await procCpu(access, s, last)
+    } else {
+      value = await luciCpu(access, s)
+    }
+    if (value) {
+      return value
+    }
+  }
+  return invalidNative ? missing('固件未返回有效 CPU 使用率') : undefined
+}
+
+async function temperature(access: ManagementAccess): Promise<string | undefined> {
   const results = await Promise.all([file(access, '/sys/class/thermal/thermal_zone0/type'),
     file(access, '/sys/class/thermal/thermal_zone0/temp')])
   const sensor = text(results[0].data['data'])
   const raw = text(results[1].data['data'])
-  const error = results[0].error || results[1].error
-  if (error || !/cpu|soc|x86_pkg_temp/i.test(sensor)) {
-    s.temperature = missing(error || '未识别 CPU 温度传感器')
-  } else if (!/^-?\d+$/.test(raw) || Number(raw) < -50000 || Number(raw) > 200000) {
-    s.temperature = missing('温度读数异常')
-  } else {
-    s.temperature = `${(Number(raw) / 1000).toFixed(1)} °C`
+  for (const result of results) {
+    if (result.error && !result.unavailable) {
+      return metricError(result)
+    }
   }
+  if (!results[0].unavailable && !/cpu|soc|x86_pkg_temp/i.test(sensor)) {
+    return missing('未识别 CPU 温度传感器')
+  }
+  if (!results[1].unavailable && (!/^-?\d+$/.test(raw) || Number(raw) < -50000 || Number(raw) > 200000)) {
+    return missing('温度读数异常')
+  }
+  if (results[0].unavailable || results[1].unavailable) {
+    return undefined
+  }
+  return `${(Number(raw) / 1000).toFixed(1)} °C`
+}
+
+async function cpuMetrics(access: ManagementAccess, s: Sample, last: Sample | undefined,
+  live: () => boolean): Promise<void> {
+  const values = await Promise.all([
+    s.cpuProbe.sample(last?.cpuProbe, () => cpu(access, s, last, live)),
+    s.temperatureProbe.sample(last?.temperatureProbe, () => temperature(access))
+  ])
+  s.cpu = values[0]
+  s.temperature = values[1]
 }
 
 function capacity(total: number, used: number): StorageUsage | undefined {
@@ -379,30 +477,62 @@ interface DeviceParams {
   name: string
 }
 
-async function counters(access: ManagementAccess, device: string, live: () => boolean): Promise<Object> {
-  // LuCI reads the L3 device's sysfs counters under stats, not netifd's statistics.
-  try {
-    const all = await access.rpc('luci-rpc', 'getNetworkDevices', EMPTY) as Fields
-    const link = all[device] as Fields
-    const stats = link?.['stats'] as Fields
+function procCounters(raw: string, device: string): Fields {
+  for (const line of raw.split('\n')) {
+    const colon = line.lastIndexOf(':')
+    if (colon < 0 || line.slice(0, colon).trim() !== device) {
+      continue
+    }
+    const columns = line.slice(colon + 1).trim().split(/\s+/)
+    const stats: Fields = {}
+    stats['rx_bytes'] = /^\d+$/.test(columns[0]) ? Number(columns[0]) : -1
+    stats['tx_bytes'] = /^\d+$/.test(columns[8]) ? Number(columns[8]) : -1
+    return stats
+  }
+  return EMPTY
+}
+
+async function counters(access: ManagementAccess, s: Sample, live: () => boolean): Promise<Reply> {
+  const sources = ['luci', 'netifd', 'proc']
+  const preferred = sources.indexOf(s.counterSource)
+  if (preferred > 0) {
+    sources.splice(preferred, 1)
+    sources.unshift(s.counterSource)
+  }
+  let missingStats = false
+  let error = ''
+  for (const source of sources) {
+    if (!live()) {
+      break
+    }
+    let reply: Reply
+    let stats: Fields
+    if (source === 'luci') {
+      reply = await read(access.rpc('luci-rpc', 'getNetworkDevices', EMPTY))
+      const device = reply.data[s.device] as Fields
+      stats = device?.['stats'] as Fields
+    } else if (source === 'netifd') {
+      const params: DeviceParams = { name: s.device }
+      reply = await read(access.rpc('network.device', 'status', params))
+      stats = reply.data['statistics'] as Fields
+    } else {
+      reply = await file(access, '/proc/net/dev')
+      stats = procCounters(text(reply.data['data']), s.device)
+    }
+    if (reply.error && !reply.unavailable) {
+      return reply
+    }
     if (stats && (count(stats['rx_bytes']) >= 0 || count(stats['tx_bytes']) >= 0)) {
-      return stats
+      s.counterSource = source
+      return { data: stats, error: '' }
     }
-  } catch (error) {
-    if (!isRpcUnavailable(error as Error)) {
-      throw error as Error
+    if (reply.unavailable) {
+      error = reply.error
+    } else {
+      missingStats = true
     }
   }
-  if (!live()) {
-    return EMPTY
-  }
-  const params: DeviceParams = { name: device }
-  const legacy = await access.rpc('network.device', 'status', params) as Fields
-  const stats = legacy['statistics']
-  if (!stats || typeof stats !== 'object') {
-    throw new Error('缺少接口计数器')
-  }
-  return stats
+  return { data: EMPTY, error: missingStats ? '缺少接口计数器' : error }
 }
 
 async function traffic(access: ManagementAccess, s: Sample, last: Sample | undefined, summary: boolean,
@@ -434,7 +564,10 @@ async function traffic(access: ManagementAccess, s: Sample, last: Sample | undef
   if (!live()) {
     return
   }
-  const reply = await read(counters(access, s.device, live))
+  if (last && s.device === last.device && s.link === last.link) {
+    s.counterSource = last.counterSource
+  }
+  const reply = await counters(access, s, live)
   s.time = monotonicMs()
   s.rx = count(reply.data['rx_bytes'])
   s.tx = count(reply.data['tx_bytes'])
@@ -443,7 +576,8 @@ async function traffic(access: ManagementAccess, s: Sample, last: Sample | undef
   s.sent = s.tx < 0 ? error : bytes(s.tx)
   s.down = s.rx < 0 ? error : BASELINE
   s.up = s.tx < 0 ? error : BASELINE
-  if (!last || s.device !== last.device || s.link !== last.link || s.time <= last.time ||
+  if (!last || s.device !== last.device || s.link !== last.link || s.counterSource !== last.counterSource ||
+    s.time <= last.time ||
     (s.seconds >= 0 && s.seconds < last.seconds) || (s.rx >= 0 && s.rx < last.rx) || (s.tx >= 0 && s.tx < last.tx)) {
     return
   }
@@ -465,7 +599,7 @@ export async function readSample(access: ManagementAccess, summary: boolean, las
   const jobs = [traffic(access, s, last, summary, live, dump), systemInfo(access, s, summary, live),
     devices(access, s, dump, live)]
   if (!summary) {
-    jobs.push(cpu(access, s, last, live), temperature(access, s), board(access, s), connections(access, s))
+    jobs.push(cpuMetrics(access, s, last, live), board(access, s), connections(access, s))
   }
   await Promise.all(jobs)
   const now = new Date()

@@ -252,8 +252,12 @@ export struct Monitor {
           Span('  1 分钟').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_sub'))
         }.margin({ bottom: 2 })
         this.note(() => `5 分 ${this.reading.loads[1]} · 15 分 ${this.reading.loads[2]}`, 11)
-        this.note(() => `CPU 使用率 ${this.waiting ? '等待采样' : this.reading.cpu}`, 11)
-        this.note(() => `CPU 温度 ${this.reading.temperature}`, 11)
+        if (this.reading.cpu !== RPC_UNSUPPORTED) {
+          this.note(() => `CPU 使用率 ${this.waiting ? '等待采样' : this.reading.cpu}`, 11)
+        }
+        if (this.reading.temperature !== RPC_UNSUPPORTED) {
+          this.note(() => `CPU 温度 ${this.reading.temperature}`, 11)
+        }
       } else {
         if (this.reading.memoryPercent >= 0) {
           Text() {
