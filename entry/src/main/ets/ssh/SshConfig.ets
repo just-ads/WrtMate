@@ -15,13 +15,15 @@ export struct SshConfig {
   @State private username: string = 'root'
   @State private password: string = ''
   @State private remember: boolean = false
+  @State private useLuci: boolean = false
   @State private message: string = ''
 
   aboutToAppear(): void {
     this.host = this.initial.host
     this.port = String(this.initial.port)
     this.username = this.initial.username
-    this.remember = this.saved
+    this.useLuci = this.initial.useLuci === true
+    this.remember = !this.useLuci && this.saved
   }
 
   aboutToDisappear(): void {
@@ -29,6 +31,7 @@ export struct SshConfig {
   }
 
   private accountChanged(): void {
+    this.useLuci = false
     this.password = ''
     this.remember = false
     this.message = ''
@@ -45,8 +48,11 @@ export struct SshConfig {
       this.message = (error as Error).message
       return
     }
+    if (this.useLuci) {
+      target.useLuci = true
+    }
     const reusable = this.saved && this.remember && sameAccount(this.initial, target)
-    if ((connect || this.remember) && !this.password && !reusable) {
+    if (!this.useLuci && (connect || this.remember) && !this.password && !reusable) {
       this.message = '请填写 SSH 密码'
       return
     }
@@ -86,21 +92,37 @@ export struct SshConfig {
           this.username = value
           this.accountChanged()
         })
-        this.field('密码', () => this.password, this.saved && this.remember && this.host === this.initial.host &&
-          this.port === String(this.initial.port) && this.username === this.initial.username ?
-          '已保存，留空继续使用' : '连接时必填', InputType.Password, (value: string) => {
-            this.password = value
-            this.message = ''
-          })
         Row() {
-          Text('保存密码').fontSize(13).fontColor($r('app.color.wb_ink'))
-          Blank()
-          Checkbox().select(this.remember).accessibilityText('保存密码').selectedColor($r('app.color.wb_blue'))
-            .onChange((value: boolean) => { this.remember = value })
+          Text('使用 LuCI 登录密码').fontSize(13).fontColor($r('app.color.wb_ink')).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.useLuci })
+            .accessibilityText('使用 LuCI 登录密码').selectedColor($r('app.color.wb_blue'))
+            .onChange((value: boolean) => {
+              this.useLuci = value
+              if (value) {
+                this.password = ''
+                this.remember = false
+              }
+              this.message = ''
+            })
         }.height(48).width('100%')
+        if (!this.useLuci) {
+          this.field('密码', () => this.password, this.saved && this.remember && this.host === this.initial.host &&
+            this.port === String(this.initial.port) && this.username === this.initial.username ?
+            '已保存，留空继续使用' : '连接时必填', InputType.Password, (value: string) => {
+              this.password = value
+              this.message = ''
+            })
+          Row() {
+            Text('保存密码').fontSize(13).fontColor($r('app.color.wb_ink'))
+            Blank()
+            Checkbox().select(this.remember).accessibilityText('保存密码').selectedColor($r('app.color.wb_blue'))
+              .onChange((value: boolean) => { this.remember = value })
+          }.height(48).width('100%')
+        }
       }.width('100%').padding({ left: 14, right: 14, top: 4, bottom: 4 })
         .backgroundColor($r('app.color.surface')).borderRadius(18)
-      Text(this.remember ? '密码仅保存在本机 AssetStore。' : '不保留密码。保存配置后将删除此节点已存的 SSH 密码。')
+      Text(this.useLuci ? '仅限本节点主机和用户名匹配时使用已保存的 LuCI 密码。只记住选择，保存后删除原 SSH 密码。' :
+        this.remember ? '密码仅保存在本机 AssetStore。' : '不保留密码。保存配置后将删除此节点已存的 SSH 密码。')
         .fontColor($r('app.color.wb_sub')).fontSize(13).lineHeight(21)
       if (this.message || this.failure) {
         Text(this.message || this.failure).fontSize(13).fontColor($r('app.color.wb_red')).padding(12)

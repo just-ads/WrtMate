@@ -7,6 +7,7 @@ export interface SshTarget {
   host: string
   port: number
   username: string
+  useLuci?: boolean
 }
 
 export function sameAccount(a: SshTarget, b: SshTarget): boolean {
@@ -149,11 +150,21 @@ async function write(query: asset.AssetMap, value: string, failure: string): Pro
 }
 
 async function erase(query: asset.AssetMap): Promise<void> {
-  try {
-    await asset.remove(query)
-  } catch (error) {
-    if ((error as BusinessError).code !== asset.ErrorCode.NOT_FOUND) {
-      throw new SshStorageError('无法清除旧 SSH 记录', error as BusinessError)
+  // AssetStore accepts critical labels for queries, but not for removal.
+  const rows = await find(query, asset.ReturnType.ATTRIBUTES)
+  for (const row of rows) {
+    const alias = row.get(asset.Tag.ALIAS)
+    if (!(alias instanceof Uint8Array) || !alias.length) {
+      throw new SshStorageError('无法清除旧 SSH 记录：缺少记录别名')
+    }
+    const key: asset.AssetMap = new Map<asset.Tag, asset.Value>()
+    key.set(asset.Tag.ALIAS, alias)
+    try {
+      await asset.remove(key)
+    } catch (error) {
+      if ((error as BusinessError).code !== asset.ErrorCode.NOT_FOUND) {
+        throw new SshStorageError('无法清除旧 SSH 记录', error as BusinessError)
+      }
     }
   }
 }
@@ -165,10 +176,14 @@ async function load(nodeId: string): Promise<SshTarget | undefined> {
   }
   try {
     const target = JSON.parse(text) as SshTarget
-    if (typeof target.port !== 'number') {
-      throw new Error('端口类型错误')
+    if (typeof target.port !== 'number' || (target.useLuci !== undefined && typeof target.useLuci !== 'boolean')) {
+      throw new Error('SSH 配置类型错误')
     }
-    return sshTarget(target.host, String(target.port), target.username)
+    const result = sshTarget(target.host, String(target.port), target.username)
+    if (target.useLuci) {
+      result.useLuci = true
+    }
+    return result
   } catch (error) {
     throw new SshStorageError('SSH 配置格式错误')
   }
@@ -188,6 +203,9 @@ export async function readSshPassword(nodeId: string, target: SshTarget): Promis
 
 export async function saveSsh(nodeId: string, target: SshTarget, remember: boolean, password: string): Promise<void> {
   return serialized(async () => {
+    if (target.useLuci && (remember || password)) {
+      throw new SshStorageError('使用 LuCI 登录密码时不能同时设置 SSH 密码')
+    }
     const old = await load(nodeId)
     const unchanged = old !== undefined && sameAccount(old, target)
     if (remember && !password && (!unchanged ||
@@ -197,7 +215,7 @@ export async function saveSsh(nodeId: string, target: SshTarget, remember: boole
     if (old && (!remember || !unchanged)) {
       await erase(passwordQuery(nodeId))
     }
-    if (!unchanged) {
+    if (!unchanged || old?.useLuci !== target.useLuci) {
       await write(record(nodeId, 'config'), JSON.stringify(target), '无法写入 SSH 连接配置')
     }
     if (remember && password) {

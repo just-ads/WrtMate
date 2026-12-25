@@ -1,4 +1,7 @@
 import { BusinessError } from '@kit.BasicServicesKit'
+import { url } from '@kit.ArkTS'
+import { readManagement } from '../data/Vault'
+import { address, ServiceEndpoint } from '../model/Types'
 import { SshConfig } from './SshConfig'
 import { AppIcon, Icon } from '../components/AppIcon'
 import { hasSshPassword, readSsh, readSshPassword, readSshPin, sameAccount, saveSsh, SshTarget, trustSsh,
@@ -24,8 +27,37 @@ enum Phase {
   Storage = '安全存储异常'
 }
 
-function emptyTarget(): SshTarget {
-  return { host: '', port: 22, username: 'root' }
+function managementHost(address: string): string {
+  if (!address) {
+    return ''
+  }
+  try {
+    const endpoint = url.URL.parseURL(address)
+    if ((endpoint.protocol !== 'http:' && endpoint.protocol !== 'https:') || endpoint.username || endpoint.password) {
+      return ''
+    }
+    return endpoint.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  } catch (error) {
+    // An invalid stored URL cannot authorize reuse or prevent independent SSH setup.
+    if ((error as BusinessError).code === 10200002) {
+      return ''
+    }
+    throw error as Error
+  }
+}
+
+function emptyTarget(host: string = ''): SshTarget {
+  return { host, port: 22, username: 'root' }
+}
+
+function initialTarget(core: ServiceEndpoint, channel: string): SshTarget {
+  const endpoint = channel === 'offline' ? core.lanUrl || core.wanUrl : address(core, channel)
+  return emptyTarget(managementHost(endpoint))
+}
+
+function matchesManagement(core: ServiceEndpoint, nodeId: string, target: SshTarget): boolean {
+  return core.source === 'core_luci' && core.routerId === nodeId && !!target.host &&
+    (target.host === managementHost(core.lanUrl) || target.host === managementHost(core.wanUrl))
 }
 
 interface ShellExit {
@@ -46,7 +78,7 @@ class Shell {
 
   constructor(nodeId: string, target: SshTarget, saved: boolean) {
     this.nodeId = nodeId
-    this.target = { host: target.host, port: target.port, username: target.username }
+    this.target = { host: target.host, port: target.port, username: target.username, useLuci: target.useLuci }
     this.saved = saved
     this.transport = new SshTransport((data: string) => {
       this.buffer.write(data)
@@ -91,6 +123,8 @@ export function closeSshSession(): void {
 @Component
 export struct Terminal {
   @Prop @Watch('changeNode') nodeId: string
+  @Prop core: ServiceEndpoint
+  @Prop channel: string
   @Prop nodeName: string
   @Prop @Watch('activate') active: boolean
   @Prop @Watch('activate') foreground: boolean
@@ -166,7 +200,8 @@ export struct Terminal {
       } else {
         // The management sheet also displays the SSH status on non-SSH tabs.
         this.started = true
-        this.target = { host: shell.target.host, port: shell.target.port, username: shell.target.username }
+        this.target = { host: shell.target.host, port: shell.target.port, username: shell.target.username,
+          useLuci: shell.target.useLuci }
         this.saved = shell.saved
         this.attach(shell)
         this.status(Phase.Online)
@@ -263,18 +298,19 @@ export struct Terminal {
       if (run !== this.epoch) {
         return
       }
-      const saved = target ? await hasSshPassword(id, target) : false
+      const saved = target && !target.useLuci ? await hasSshPassword(id, target) : false
       if (run !== this.epoch) {
         return
       }
-      this.target = target ?? emptyTarget()
+      this.target = target ?? initialTarget(this.core, this.channel)
       this.saved = saved
+      this.saveError = ''
       if (!edit && !connect && target && lastExit?.nodeId === id) {
         this.status(lastExit.phase)
         return
       }
       this.status(target ? Phase.Offline : Phase.Empty)
-      if (edit || !target || !saved) {
+      if (edit || !target || !this.hasLogin()) {
         this.editing = edit || (this.active && this.foreground)
       } else if (connect && visibility === this.visibilityEpoch && this.active && this.foreground) {
         this.connect('')
@@ -290,9 +326,14 @@ export struct Terminal {
     if (this.saving || !this.editing) {
       return
     }
+    if (target.useLuci && !matchesManagement(this.core, this.nodeId, target)) {
+      this.saveError = '使用 LuCI 登录密码时，SSH 主机须与当前节点的内网或公网主机一致'
+      return
+    }
     const changedHost = this.target.host !== target.host || this.target.port !== target.port
     const blocked = this.phase === Phase.Blocked && !changedHost
-    if (!connect && sameAccount(this.target, target) && this.saved === remember && !password) {
+    if (!connect && this.phase !== Phase.Empty && sameAccount(this.target, target) &&
+      this.target.useLuci === target.useLuci && this.saved === remember && !password) {
       this.editing = false
       return
     }
@@ -352,12 +393,22 @@ export struct Terminal {
     }
   }
 
+  private hasLogin(): boolean {
+    return this.saved || this.target.useLuci === true
+  }
+
   private async connect(password: string, expected: string = ''): Promise<void> {
-    if (!this.active || !this.foreground || (!password && !this.saved) || !this.target.host) {
+    if (!this.active || !this.foreground || (!password && !this.hasLogin()) || !this.target.host) {
       return
     }
     const target = this.target
     const id = this.nodeId
+    if (target.useLuci && !matchesManagement(this.core, id, target)) {
+      this.stop(Phase.Offline)
+      this.saveError = 'SSH 主机已不匹配当前节点，请检查主机或关闭「使用 LuCI 登录密码」'
+      this.editing = true
+      return
+    }
     const old = this.previous
     this.release()
     lastExit = undefined
@@ -424,7 +475,21 @@ export struct Terminal {
         }
         this.updatingPin = false
       }
-      if (!this.password) {
+      if (shell.target.useLuci) {
+        const serviceId = this.core.id
+        const login = matchesManagement(this.core, shell.nodeId, shell.target) ? await readManagement(this.core) : undefined
+        if (run !== this.epoch) {
+          return
+        }
+        if (this.core.id !== serviceId || !matchesManagement(this.core, shell.nodeId, shell.target) ||
+          !login?.password || login.username !== shell.target.username || login.password.includes('\x00')) {
+          this.stop(Phase.Offline)
+          this.saveError = '请确认节点已保存 LuCI 密码，且主机、用户名与 SSH 一致，或改用独立 SSH 密码'
+          this.editing = this.active
+          return
+        }
+        this.password = login.password
+      } else if (!this.password) {
         const saved = await readSshPassword(this.nodeId, this.target)
         if (run !== this.epoch) {
           return
@@ -477,7 +542,7 @@ export struct Terminal {
   }
 
   private confirmReview(): void {
-    if (this.active && this.phase === Phase.Review && this.checked && (this.saved || this.supplement) &&
+    if (this.active && this.phase === Phase.Review && this.checked && (this.hasLogin() || this.supplement) &&
       !this.supplement.includes('\x00')) {
       this.connect(this.supplement, this.presented)
     }
@@ -557,7 +622,7 @@ export struct Terminal {
           }
         })
       } else {
-        if (!this.saved) {
+        if (!this.hasLogin()) {
           TextInput({ text: this.supplement, placeholder: '重新连接需补输 SSH 密码' })
             .height(44).type(InputType.Password).enableAutoFill(false).backgroundColor($r('app.color.surface'))
             .accessibilityText('SSH 密码').fontSize(14).fontColor($r('app.color.wb_ink'))
@@ -570,7 +635,7 @@ export struct Terminal {
             .onClick(() => { this.checked = !this.checked })
         }.height(44)
         Button('更新信任并重新连接').height(44).width('100%').fontSize(14).backgroundColor($r('app.color.wb_blue'))
-          .fontColor(Color.White).enabled(this.checked && (this.saved || this.supplement.length > 0) &&
+          .fontColor(Color.White).enabled(this.checked && (this.hasLogin() || this.supplement.length > 0) &&
           !this.supplement.includes('\x00')).onClick(() => this.confirmReview())
       }
     }
@@ -650,7 +715,7 @@ export struct Terminal {
             .enabled(!this.saving).onClick(() => this.closeSheet())
         }.width('100%')
         if (this.editing) {
-          Text(`${this.nodeName} · 仅直连 SSH 主机，不使用 LuCI 地址或凭据。命令以所填账号的实际权限执行。`)
+          Text(`${this.nodeName} · 直连 SSH 主机，命令以所填账号的实际权限执行。`)
             .fontColor($r('app.color.wb_sub')).fontSize(13).lineHeight(21)
           SshConfig({ initial: this.target, saved: this.saved, connected: this.phase === Phase.Online,
             busy: this.saving, failure: this.saveError, active: this.active,

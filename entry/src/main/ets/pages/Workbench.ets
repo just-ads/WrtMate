@@ -92,7 +92,8 @@ export struct Workbench {
             onStatus: (status: string) => { this.status = status } })
         }, (key: string) => key)
         Column() {
-          Terminal({ nodeId: this.core.routerId, nodeName: this.nodeName, active: this.tab === 'ssh',
+          Terminal({ nodeId: this.core.routerId, nodeName: this.nodeName, core: this.core, channel: this.channel,
+            active: this.tab === 'ssh',
             foreground: this.foreground,
             bottomInset: this.bottomInset, configTick: this.configTick, onStatus: (text: string) => { this.ssh = text } })
         }.width('100%').height('100%').visibility(this.tab === 'ssh' ? Visibility.Visible : Visibility.None)
