@@ -4,15 +4,15 @@ import { uid } from '../model/Types'
 import { ManagementAccess } from '../web/OpenWrtAuthManager'
 import { RPC_UNSUPPORTED } from '../web/LuciProtocol'
 import { ipv4 } from './LocalAddress'
-import { LanDevice, LanSnapshot, macAddress, readLan, readNames, usable } from './Neighbors'
+import { LanDevice, LanSnapshot, macAddress, readLan, usable } from './Neighbors'
 
 export interface Assignment {
-  note: string
-  name: string
   ip: string
 }
 
 export interface Host extends Assignment {
+  note: string
+  name: string
   section: string
   macs: string[]
   extra: boolean
@@ -26,8 +26,7 @@ export interface EditState {
   current?: Host
   client: LanDevice
   offline: boolean
-  owner: string
-  canDelete: boolean
+  section: string
 }
 
 interface Lease {
@@ -184,17 +183,13 @@ export async function readLeases(access: ManagementAccess): Promise<LanDevice[]>
   return rows
 }
 
-async function allowed(access: ManagementAccess, scope: string, object: string, method: string): Promise<boolean> {
+async function requirePermission(access: ManagementAccess, scope: string, object: string, method: string): Promise<void> {
   const query: PermissionQuery = { scope, object, function: method }
   const result = await access.rpc('session', 'access', query) as Permission
   if (typeof result.access !== 'boolean') {
     throw new Error('权限核对结果格式异常')
   }
-  return result.access
-}
-
-async function requirePermission(access: ManagementAccess, scope: string, object: string, method: string): Promise<void> {
-  if (!await allowed(access, scope, object, method)) {
+  if (!result.access) {
     throw new Error(RPC_UNSUPPORTED)
   }
 }
@@ -217,9 +212,16 @@ async function checkPending(access: ManagementAccess, expected: string[][]): Pro
   }
 }
 
-// Only a random namespace is kept locally. Existing named and anonymous host
-// records never become ours as a consequence of editing them.
-async function ownerSection(ctx: common.UIAbilityContext, access: ManagementAccess, mac: string): Promise<string> {
+async function prepareMutation(access: ManagementAccess, method: string): Promise<void> {
+  await checkPending(access, [])
+  await requirePermission(access, 'uci', 'dhcp', 'write')
+  await requirePermission(access, 'ubus', 'uci', method)
+  await requirePermission(access, 'ubus', 'uci', 'apply')
+  await requirePermission(access, 'ubus', 'uci', 'confirm')
+}
+
+// This namespace only supplies a collision-checked section name for new hosts.
+async function newSection(ctx: common.UIAbilityContext, access: ManagementAccess, mac: string): Promise<string> {
   const store = await preferences.getPreferences(ctx, { name: 'dhcp_owners' })
   const key = access.service.routerId
   let token = await store.get(key, '')
@@ -229,23 +231,25 @@ async function ownerSection(ctx: common.UIAbilityContext, access: ManagementAcce
     await store.flush()
   }
   if (typeof token !== 'string' || !/^[0-9a-f]{32}$/i.test(token)) {
-    throw new Error('无法确认 DHCP 记录归属')
+    throw new Error('无法生成 DHCP 记录标识')
   }
   return `wrtmate_${token}_${mac.replace(/:/g, '')}`
 }
 
 export async function prepareEdit(ctx: common.UIAbilityContext, access: ManagementAccess, client: LanDevice,
   hosts: Host[], valid: () => boolean, offline: boolean): Promise<EditState> {
+  if (!client.mac || macAddress(client.mac) !== client.mac) {
+    throw new Error('无法核对设备 MAC')
+  }
   const current = matchHost(hosts, client.mac)
-  const owner = await ownerSection(ctx, access, client.mac)
-  if (hosts.some((host: Host) => host.section === owner && host !== current)) {
-    throw new Error('DHCP 记录归属已变，请在 LuCI 核对')
+  const section = current?.section ?? await newSection(ctx, access, client.mac)
+  if (!current && hosts.some((host: Host) => host.section === section)) {
+    throw new Error('新记录标识已被占用，请在 LuCI 核对')
   }
   const lan = await readLan(access)
   if (!valid()) {
     throw new Error('设备编辑已取消')
   }
-  await readNames(access, lan.occupied)
   const leases = await readLeases(access)
   if (!valid()) {
     throw new Error('设备编辑已取消')
@@ -261,60 +265,33 @@ export async function prepareEdit(ctx: common.UIAbilityContext, access: Manageme
       throw new Error('设备记录或当前 IP 已变化，请刷新设备列表')
     }
   }
-  await checkPending(access, [])
-  await requirePermission(access, 'uci', 'dhcp', 'write')
-  await requirePermission(access, 'ubus', 'uci', current ? 'set' : 'add')
-  await requirePermission(access, 'ubus', 'uci', 'apply')
-  await requirePermission(access, 'ubus', 'uci', 'confirm')
-  const canDelete = current !== undefined && current.section === owner && !current.extra &&
-    await allowed(access, 'ubus', 'uci', 'delete')
-  return { lan, hosts, leases, current, client, offline, owner, canDelete }
-}
-
-function emptyAssignment(draft: Assignment): boolean {
-  return !draft.note && !draft.name && !draft.ip
+  await prepareMutation(access, current ? 'set' : 'add')
+  return { lan, hosts, leases, current, client, offline, section }
 }
 
 export function conflict(state: EditState, draft: Assignment): string {
-  const name = draft.name.toLowerCase()
-  if (state.current?.section === state.owner && !state.current.extra && emptyAssignment(draft) && !state.canDelete) {
-    return RPC_UNSUPPORTED
+  if (!draft.ip) {
+    return ''
   }
-  if (Array.from(draft.note).length > 64 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(draft.note)) {
-    return '设备备注限 64 个字符，不能包含换行或控制字符。'
-  }
-  if (draft.name && !/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(draft.name)) {
-    return '主机名限 1–63 个英文字母、数字或短横线，首尾不能为短横线。'
-  }
-  if (draft.ip && !usable(state.lan, draft.ip)) {
+  if (!usable(state.lan, draft.ip)) {
     return '请使用所在 LAN 的有效 IPv4，不能使用网关、网络或广播地址。'
   }
   for (const other of state.lan.occupied.concat(state.leases)) {
-    if (other.mac !== state.client.mac) {
-      if (name && name === other.name.toLowerCase()) {
-        return '该主机名已被其他设备使用。'
-      }
-      if (draft.ip && draft.ip === other.ip) {
-        return '该 IPv4 已被其他设备占用。'
-      }
+    if (other.mac !== state.client.mac && draft.ip === other.ip) {
+      return '该 IPv4 已被其他设备占用。'
     }
   }
   for (const other of state.hosts) {
-    if (other.section !== state.current?.section) {
-      if (name && name === other.name.toLowerCase()) {
-        return '该主机名已在其他 DHCP 记录中使用。'
-      }
-      if (draft.ip && draft.ip === other.ip) {
-        return '该 IPv4 已为其他设备预留。'
-      }
+    if (other.section !== state.current?.section && draft.ip === other.ip) {
+      return '该 IPv4 已为其他设备预留。'
     }
   }
   return ''
 }
 
-function mutation(state: EditState, draft: Assignment): Mutation {
+function mutation(state: EditState, ip: string): Mutation {
   const host = state.current
-  const section = host?.section ?? state.owner
+  const section = state.section
   const params: UciParams = { config: 'dhcp' }
   const values: Record<string, string> = {}
   const delta: string[][] = []
@@ -325,49 +302,83 @@ function mutation(state: EditState, draft: Assignment): Mutation {
     delta.push(['set', section, 'host'], ['set', section, 'mac', state.client.mac])
   } else {
     params.section = section
-    if (host.section === state.owner && !host.extra && emptyAssignment(draft)) {
-      return { method: 'delete', params, delta: [['remove', section]] }
-    }
   }
-  // libuci treats a set to the empty string as deleting that option. Keeping
-  // all fields in one RPC avoids a partial set/delete pair.
-  if (draft.note !== (host?.note ?? '')) {
-    values[NOTE] = draft.note
-    delta.push(draft.note ? ['set', section, NOTE, draft.note] : ['remove', section, NOTE])
-  }
-  if (draft.name !== (host?.name ?? '')) {
-    values['name'] = draft.name
-    delta.push(draft.name ? ['set', section, 'name', draft.name] : ['remove', section, 'name'])
-  }
-  if (draft.ip !== (host?.ip ?? '')) {
-    values['ip'] = draft.ip
-    delta.push(draft.ip ? ['set', section, 'ip', draft.ip] : ['remove', section, 'ip'])
-  }
-  if (!Object.keys(values).length || (!host && emptyAssignment(draft))) {
-    throw new Error('没有需要提交的变更')
-  }
+  values['ip'] = ip
+  delta.push(['set', section, 'ip', ip])
   params.values = values
   return { method: host ? 'set' : 'add', params, delta }
 }
 
+function matchesAssignment(state: EditState, result: Host | undefined, ip: string): boolean {
+  if (!result || result.section !== state.section || result.ip !== ip) {
+    return false
+  }
+  if (!state.current) {
+    return !result.name && !result.note && !result.extra
+  }
+  // UCI may reorder options on set. Verify all original options except the changed IP.
+  const before = JSON.parse(state.current.signature) as Record<string, Object>
+  const after = JSON.parse(result.signature) as Record<string, Object>
+  before['ip'] = ip
+  const keys = Object.keys(before)
+  return keys.length === Object.keys(after).length && keys.every((key: string) =>
+    JSON.stringify(before[key]) === JSON.stringify(after[key]))
+}
+
 export async function saveEdit(ctx: common.UIAbilityContext, access: ManagementAccess, state: EditState,
   draft: Assignment, valid: () => boolean): Promise<void> {
+  const ip = draft.ip
+  if (!ip || ip === state.current?.ip) {
+    throw new Error('没有需要提交的固定 IPv4 变更')
+  }
   const sameSession = access.sessionGuard()
   const latest = await prepareEdit(ctx, access, state.client, state.hosts, valid, state.offline)
-  latest.hosts = await readHosts(access, state.current ? '' : state.owner)
+  latest.hosts = await readHosts(access, state.current ? '' : state.section)
   latest.current = matchHost(latest.hosts, state.client.mac)
   if (latest.lan.gateway !== state.lan.gateway || latest.lan.prefix !== state.lan.prefix ||
-    latest.lan.device !== state.lan.device || latest.owner !== state.owner ||
+    latest.lan.device !== state.lan.device || latest.section !== state.section ||
     latest.current?.signature !== state.current?.signature) {
     throw new Error('LAN 或 DHCP 配置已变化，请重新读取后核对')
   }
-  const message = conflict(latest, draft)
+  const message = conflict(latest, { ip })
   if (message) {
     throw new Error(message)
   }
-  const change = mutation(latest, draft)
+  const change = mutation(latest, ip)
+  await applyMutation(access, change, () => valid() && sameSession(), (hosts: Host[]) =>
+    matchesAssignment(latest, matchHost(hosts, latest.client.mac), ip))
+}
+
+export async function deleteBinding(access: ManagementAccess, mac: string, expected: Host | undefined,
+  valid: () => boolean): Promise<void> {
+  const key = macAddress(mac)
+  if (!key) {
+    throw new Error('无法核对设备 MAC')
+  }
+  const sameSession = access.sessionGuard()
+  if (expected) {
+    await prepareMutation(access, 'delete')
+  } else {
+    await checkPending(access, [])
+  }
+  const current = matchHost(await readHosts(access), key)
+  if (!valid() || !sameSession() || current?.signature !== expected?.signature || current?.section !== expected?.section) {
+    throw new Error('操作中断、会话或 DHCP 配置已变化，请重新读取后核对')
+  }
+  if (!current) {
+    return
+  }
+  const section = current.section
+  const params: UciParams = { config: 'dhcp', section }
+  const change: Mutation = { method: 'delete', params, delta: [['remove', section]] }
+  await applyMutation(access, change, () => valid() && sameSession(), (hosts: Host[]) =>
+    !matchHost(hosts, key) && !hosts.some((host: Host) => host.section === section))
+}
+
+async function applyMutation(access: ManagementAccess, change: Mutation, valid: () => boolean,
+  verify: (hosts: Host[]) => boolean): Promise<void> {
   await checkPending(access, [])
-  if (!valid() || !sameSession()) {
+  if (!valid()) {
     throw new Error('设备编辑已中断或会话已变化，请重新读取配置核对。')
   }
   try {
@@ -376,23 +387,21 @@ export async function saveEdit(ctx: common.UIAbilityContext, access: ManagementA
   } catch (error) {
     throw new Error(`保存失败或结果未确认，未应用。${(error as Error).message}。请重新读取配置核对。`)
   }
-  if (!valid() || !sameSession()) {
+  if (!valid()) {
     throw new Error('已暂存但未应用，请先在 LuCI 核对待应用变更。')
   }
   let stage = '临时应用'
   try {
     await access.rpc('uci', 'apply', APPLY)
     stage = '应用后复核'
-    if (!valid() || !sameSession()) {
+    if (!valid()) {
       throw new Error('操作中断或会话已变化')
     }
-    const result = matchHost(await readHosts(access), state.client.mac)
-    if (change.method === 'delete' ? !!result : (!result || result.section !== (latest.current?.section ?? latest.owner) ||
-      result.note !== draft.note || result.name !== draft.name || result.ip !== draft.ip)) {
+    if (!verify(await readHosts(access))) {
       throw new Error('读取结果与预期不符')
     }
     await checkPending(access, [])
-    if (!valid() || !sameSession()) {
+    if (!valid()) {
       throw new Error('操作中断或会话已变化')
     }
     stage = '确认'

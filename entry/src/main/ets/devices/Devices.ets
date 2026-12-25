@@ -1,11 +1,13 @@
 import { common } from '@kit.AbilityKit'
+import { systemDateTime } from '@kit.BasicServicesKit'
 import { AppIcon, Icon } from '../components/AppIcon'
 import { foreground } from '../Foreground'
 import { ManagementAccess } from '../web/OpenWrtAuthManager'
 import { isRpcUnavailable, rpcMessage } from '../web/LuciProtocol'
-import { Assignment, conflict, EditState, Host, listBindings, matchHost, prepareEdit, readHosts, readLeases, saveEdit } from './Dhcp'
-import { KnownDevice, mergeDevices } from './KnownDevices'
-import { localAddress } from './LocalAddress'
+import { Assignment, conflict, deleteBinding, Host, listBindings, matchHost, prepareEdit, readHosts, readLeases, saveEdit } from './Dhcp'
+import { DeviceHistory, deviceDisplayName, forgetDevice, KnownDevice, mergeDevices } from './KnownDevices'
+import { DeviceStore } from './DeviceStore'
+import { ipv4, localAddress } from './LocalAddress'
 import { LanDevice, readLan, readNames } from './Neighbors'
 
 @Styles
@@ -40,16 +42,21 @@ export struct Devices {
   @State private client: KnownDevice | undefined = undefined
   @State private ready: boolean = false
   @State private reviewed: boolean = false
+  @State private deleting: boolean = false
   @State private saving: boolean = false
   @State private saved: boolean = false
   @State private note: string = ''
   @State private originalNote: string = ''
-  @State private hostname: string = ''
+  @State private alias: string = ''
   @State private originalName: string = ''
   @State private fixed: boolean = false
   @State private ip: string = ''
   @State private reserved: string = ''
-  private edit?: EditState
+  private hosts?: Host[]
+  private binding?: Host
+  private store?: DeviceStore
+  private history?: DeviceHistory
+  private routerId: string = ''
   private generation: number = 0
   private reviewedAt: number = 0
   private refreshedAt: number = 0
@@ -92,13 +99,15 @@ export struct Devices {
     this.notice = ''
     this.ready = false
     this.reviewed = false
+    this.deleting = false
     this.saved = false
     this.saving = false
-    this.edit = undefined
+    this.hosts = undefined
+    this.binding = undefined
     this.reserved = ''
     this.note = ''
     this.originalNote = ''
-    this.hostname = ''
+    this.alias = ''
     this.originalName = ''
     this.fixed = false
     this.ip = ''
@@ -106,6 +115,9 @@ export struct Devices {
 
   private restart(): void {
     this.rows = []
+    this.history = undefined
+    this.store = undefined
+    this.routerId = ''
     this.receivedLeases = false
     this.receivedBindings = false
     this.networkChanged()
@@ -140,6 +152,7 @@ export struct Devices {
     }
     if (this.reviewed) {
       this.reviewed = false
+      this.deleting = false
       return
     }
     action?.dismiss()
@@ -164,7 +177,19 @@ export struct Devices {
     this.refreshedAt = Date.now()
     this.loading = true
     try {
+      if (!this.store || !this.history || this.routerId !== access.service.routerId) {
+        this.rows = []
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+        const store = new DeviceStore(context, access.service.routerId)
+        this.history = store.load()
+        this.store = store
+        this.routerId = access.service.routerId
+        this.rows = this.history.rows
+      }
+      const store = this.store
+      const history = this.history
       const lan = await readLan(access, undefined, () => this.valid(token, access))
+      const sampledAt = systemDateTime.getUptime(systemDateTime.TimeType.STARTUP)
       if (!this.valid(token, access)) {
         return
       }
@@ -207,7 +232,8 @@ export struct Devices {
       if (!this.valid(token, access)) {
         return
       }
-      const next = mergeDevices(lan, leases ?? [], hosts ?? [], this.rows)
+      const merged = mergeDevices(lan, leases ?? [], hosts ?? [], history, sampledAt)
+      const next = merged.rows
       this.receivedLeases = leases !== undefined
       this.receivedBindings = hosts !== undefined
       const matches = lan.online.filter((item: LanDevice) => item.ip === here)
@@ -221,6 +247,9 @@ export struct Devices {
       } else {
         this.localMac = ''
       }
+      await store.save(merged)
+      if (!this.valid(token, access)) return
+      this.history = merged
       this.rows = next
       this.error = Array.from(new Set(warnings)).join('；')
     } catch (error) {
@@ -241,12 +270,17 @@ export struct Devices {
 
   private async open(client: KnownDevice): Promise<void> {
     const access = this.access
-    if (!access || !this.visible || !this.active || this.saving || (this.client && (this.loading || this.ready))) {
+    if (!access || access.service.routerId !== this.routerId || !this.visible || !this.active || this.saving ||
+      (this.client && (this.loading || this.ready))) {
       return
     }
     this.invalidate()
     const token = this.generation
     this.client = client
+    this.note = client.note
+    this.originalNote = client.note
+    this.alias = client.alias
+    this.originalName = client.alias
     this.sheet = true
     this.loading = true
     try {
@@ -254,76 +288,118 @@ export struct Devices {
       if (!this.valid(token, access)) {
         return
       }
-      const host: Host | undefined = matchHost(hosts, client.mac)
-      this.note = host?.note ?? ''
-      this.originalNote = this.note
-      this.hostname = host?.name ?? ''
-      this.originalName = this.hostname
+      const host = matchHost(hosts, client.mac)
+      this.binding = host
+      this.hosts = hosts
       this.fixed = !!host?.ip
       this.ip = host?.ip || client.ip
       this.reserved = host?.ip || '动态分配'
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-      const edit = await prepareEdit(context, access, client, hosts, () => this.valid(token, access), !client.online)
-      if (this.valid(token, access)) {
-        this.edit = edit
-        this.ready = true
-      }
     } catch (error) {
       if (this.valid(token, access)) {
-        this.error = rpcMessage((error as Error).message, '当前仅可查看，无法核对配置、占用或权限：')
+        this.error = `仅可编辑本地名称和备注，无法更改固定 IP 或删除设备：${(error as Error).message}`
       }
     } finally {
       if (this.valid(token, access)) {
         this.loading = false
+        this.ready = true
       }
     }
   }
 
-  private draft(): Assignment {
-    const note = this.note === this.originalNote ? this.originalNote : this.note.trim()
-    return { note, name: this.hostname, ip: this.fixed ? this.ip : '' }
+  private draftNote(): string {
+    return this.note === this.originalNote ? this.originalNote : this.note.trim()
+  }
+
+  private bindingChanged(): boolean {
+    return this.fixed !== !!this.binding?.ip || (this.fixed && this.ip !== this.binding?.ip)
   }
 
   private validation(): string {
-    if (this.fixed && !this.ip) {
-      return '请输入需要预留的 IPv4。'
+    const fields = [this.alias.trim(), this.draftNote()]
+    if (fields.some((text: string, index: number) => text !== (index === 0 ? this.originalName : this.originalNote) &&
+      (Array.from(text).length > 64 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(text)))) {
+      return '名称和备注各限 64 个字符，不能包含换行或控制字符。'
     }
-    return this.edit ? conflict(this.edit, this.draft()) : ''
+    return this.fixed && ipv4(this.ip) < 0 ? '请输入有效的 IPv4 地址。' : ''
   }
 
   private changed(): boolean {
-    const before = this.edit?.current
-    const draft = this.draft()
-    return draft.note !== (before?.note ?? '') || draft.name !== (before?.name ?? '') || draft.ip !== (before?.ip ?? '')
+    return this.draftNote() !== this.originalNote || this.alias.trim() !== this.originalName || this.bindingChanged()
+  }
+
+  private reviewChanges(deleting: boolean): void {
+    this.deleting = deleting
+    this.reviewedAt = Date.now()
+    this.reviewed = true
+  }
+
+  private async updateBinding(access: ManagementAccess, client: KnownDevice, valid: () => boolean): Promise<void> {
+    if (!this.hosts) throw new Error('请先重新读取 DHCP 配置')
+    if (this.deleting || !this.fixed) {
+      await deleteBinding(access, client.mac, this.binding, valid)
+      return
+    }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext
+    const draft: Assignment = { ip: this.ip }
+    const edit = await prepareEdit(context, access, client, this.hosts, valid, !client.online)
+    const problem = conflict(edit, draft)
+    if (problem) throw new Error(problem)
+    if (valid()) await saveEdit(context, access, edit, draft, valid)
   }
 
   private async submit(): Promise<void> {
     const token = this.generation
     const access = this.access
-    const edit = this.edit
-    if (!access || !edit || !this.valid(token, access) || !this.ready || this.saving || !this.reviewed ||
-      Date.now() - this.reviewedAt < 450 || !this.changed() || this.validation()) {
+    const client = this.client
+    const store = this.store
+    const history = this.history
+    if (!access || !client || !store || !history || access.service.routerId !== this.routerId ||
+      !this.valid(token, access) || !this.ready || this.saving || !this.reviewed ||
+      Date.now() - this.reviewedAt < 450 || (!this.deleting && (!this.changed() || this.validation()))) {
       return
     }
     this.saving = true
-    const draft = this.draft()
+    this.error = ''
+    const valid = (): boolean => this.valid(token, access)
+    const changedIP = this.bindingChanged()
+    let applied = false
     try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext
-      await saveEdit(context, access, edit, draft, () => this.valid(token, access))
-      if (this.valid(token, access)) {
-        this.note = draft.note
-        this.reserved = draft.ip || '动态分配'
-        this.saved = true
-        this.notice = '已保存并应用。固定 IPv4 或恢复动态分配可能需要设备续租后生效。'
+      if (this.deleting || changedIP) {
+        await this.updateBinding(access, client, valid)
+        if (!valid()) return
+        applied = !this.deleting || !!this.binding
       }
+      const updated: KnownDevice = { mac: client.mac, name: client.name, ip: client.ip, online: client.online,
+        nameFromDhcp: client.nameFromDhcp, missed: client.missed, note: this.draftNote(), alias: this.alias.trim(),
+        reserved: this.hosts ? (this.fixed ? this.ip : '') : client.reserved }
+      const next: DeviceHistory = this.deleting ? forgetDevice(history, client) : {
+        rows: history.rows.map((row: KnownDevice) => row.mac === client.mac ? updated : row),
+        removed: history.removed, lastSeen: history.lastSeen
+      }
+      await store.save(next)
+      if (!valid()) return
+      this.history = next
+      this.rows = next.rows
+      if (this.deleting) {
+        this.saving = false
+        this.returnToList()
+        return
+      }
+      this.client = updated
+      this.note = updated.note
+      this.alias = updated.alias
+      if (this.hosts) this.reserved = updated.reserved || '动态分配'
+      this.saved = true
+      this.notice = changedIP ? '已保存并应用。设备可能需要续租后才会更换 IP。' : '已保存到本机。'
     } catch (error) {
       if (this.valid(token, access)) {
-        this.error = (error as Error).message
+        this.error = (applied ? '路由器已应用变更，但本地保存失败：' : '') + (error as Error).message
       }
     } finally {
       if (this.valid(token, access)) {
         this.ready = false
         this.reviewed = false
+        this.deleting = false
         this.saving = false
       }
     }
@@ -353,7 +429,7 @@ export struct Devices {
     Row({ space: 8 }) {
       Column({ space: 4 }) {
         Row({ space: 6 }) {
-          Text(item.name || '未命名设备').fontSize(15).fontWeight(FontWeight.Bold)
+          Text(deviceDisplayName(item)).fontSize(15).fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.wb_ink')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).flexShrink(1)
           if (item.mac === this.localMac) {
             Text('本机').fontSize(11).fontWeight(FontWeight.Medium).fontColor($r('app.color.wb_link'))
@@ -361,7 +437,7 @@ export struct Devices {
           }
         }.width('100%')
         Text(item.mac).fontSize(11).fontColor($r('app.color.wb_sub'))
-        Text(item.online ? '在线' : '离线（估算）').fontSize(11)
+        Text(item.online ? '在线' : '离线').fontSize(11)
           .fontColor(item.online ? $r('app.color.wb_green') : $r('app.color.wb_sub'))
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       Column({ space: 4 }) {
@@ -387,35 +463,35 @@ export struct Devices {
             this.divider()
           }
           this.clientRow(item)
-        }, (item: KnownDevice, index: number) => `${index}/${item.mac}/${item.ip}/${item.reserved}/${item.online}/${item.missed}/${item.name}`)
+        }, (item: KnownDevice, index: number) => JSON.stringify([index, item]))
       }.deviceCard()
     } else if (!this.error) {
       Text(this.loading ? '正在读取设备…' : '暂无已知设备').fontSize(14).fontColor($r('app.color.wb_sub'))
     }
-    Text('点选设备可修改路由器备注、DHCP 主机名或固定 IP。\n包含 LAN 邻居、DHCP 租约和静态绑定。根据邻居表估算在线状态，可能遗漏静默设备。')
-      .fontSize(12).lineHeight(19).fontColor($r('app.color.wb_sub')).width('100%')
   }
 
   @Builder
   private form() {
     Column() {
       Row({ space: 10 }) {
-        Text('路由器备注').fontSize(13).fontColor($r('app.color.wb_ink'))
+        Text('本地备注').fontSize(13).fontColor($r('app.color.wb_ink'))
         TextInput({ text: this.note, placeholder: '支持中文，最多 64 个字符' })
-          .deviceInput().accessibilityText('路由器备注').onChange((value: string) => { this.note = value })
+          .deviceInput().accessibilityText('本地备注').onChange((value: string) => { this.note = value })
       }.width('100%').constraintSize({ minHeight: 48 })
       this.divider()
       Row({ space: 10 }) {
-        Text('DHCP 主机名').fontSize(13).fontColor($r('app.color.wb_ink'))
-        TextInput({ text: this.hostname, placeholder: '留空恢复设备上报名称' })
-          .deviceInput().accessibilityText('DHCP 主机名').onChange((value: string) => { this.hostname = value })
+        Text('本地名称').fontSize(13).fontColor($r('app.color.wb_ink'))
+        TextInput({ text: this.alias, placeholder: '留空优先使用 DHCP 主机名' })
+          .deviceInput().accessibilityText('本地名称').onChange((value: string) => { this.alias = value })
       }.width('100%').constraintSize({ minHeight: 48 })
-      this.divider()
-      Row() {
-        Text('固定 IP').fontSize(13).fontColor($r('app.color.wb_ink')).layoutWeight(1)
-        Toggle({ type: ToggleType.Switch, isOn: this.fixed }).width(40).height(24).selectedColor($r('app.color.wb_blue'))
-          .accessibilityText('固定 IPv4').onChange((value: boolean) => { this.fixed = value })
-      }.width('100%').constraintSize({ minHeight: 48 })
+      if (this.hosts) {
+        this.divider()
+        Row() {
+          Text('固定 IP').fontSize(13).fontColor($r('app.color.wb_ink')).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.fixed }).width(40).height(24).selectedColor($r('app.color.wb_blue'))
+            .accessibilityText('固定 IPv4').onChange((value: boolean) => { this.fixed = value })
+        }.width('100%').constraintSize({ minHeight: 48 })
+      }
       if (this.fixed) {
         this.divider()
         Row({ space: 10 }) {
@@ -425,18 +501,22 @@ export struct Devices {
         }.width('100%').constraintSize({ minHeight: 48 })
       }
     }.deviceCard()
-    Text(`主机名可用英文字母、数字和短横线，留空恢复设备上报名称。关闭固定 IP 恢复动态分配。\nLAN 网关 ${this.edit?.lan.gateway}/${this.edit?.lan.prefix}`)
-      .fontSize(13).lineHeight(21).fontColor($r('app.color.wb_sub'))
+    if (this.error) {
+      this.problem(this.error)
+    } else if (this.binding?.ip) {
+      Text('关闭固定 IP 会删除路由器上的整条 DHCP 记录。').fontSize(13).lineHeight(21).fontColor($r('app.color.wb_amber'))
+    }
     if (this.validation()) {
       this.problem(this.validation())
     }
     Button('核对变更').width('100%').height(44)
       .fontColor(this.changed() && !this.validation() ? Color.White : $r('app.color.wb_sub'))
       .backgroundColor(this.changed() && !this.validation() ? $r('app.color.wb_blue') : $r('app.color.wb_chip'))
-      .enabled(this.changed() && !this.validation()).onClick(() => {
-        this.reviewedAt = Date.now()
-        this.reviewed = true
-      })
+      .enabled(this.changed() && !this.validation()).onClick(() => this.reviewChanges(false))
+    if (this.hosts) {
+      Button('删除设备').width('100%').height(44).fontColor($r('app.color.wb_red'))
+        .backgroundColor($r('app.color.wb_pink')).onClick(() => this.reviewChanges(true))
+    }
   }
 
   @Builder
@@ -453,20 +533,37 @@ export struct Devices {
     }.alignItems(HorizontalAlign.Start).width('100%').padding({ top: 13, bottom: 13 })
   }
 
+  private reviewMessage(): string {
+    const removal = '路由器上该设备的整条 DHCP 记录将被删除，包括主机名、备注和其他设置。'
+    if (this.deleting) {
+      return (this.binding ? removal : '当前未找到对应的 DHCP 记录。') +
+        '本机将清除设备历史、名称和备注。设备重新上线时会再次显示。'
+    }
+    if (!this.bindingChanged()) return '仅保存到本机，不更改路由器配置。'
+    return this.fixed ? '将按 MAC 地址设置固定 IP。设备可能需要续租后才会更换 IP。' : removal + '本地设备记录会保留。'
+  }
+
   @Builder
   private review() {
-    Column() {
-      this.change('路由器备注', this.originalNote || '无', this.draft().note || '无')
-      this.divider()
-      this.change('DHCP 主机名', this.originalName || '设备上报', this.hostname || '设备上报')
-      this.divider()
-      this.change('预留 IPv4', this.reserved, this.draft().ip || '动态分配')
-    }.deviceCard()
-    Text('按 MAC 地址保存并应用 DHCP 配置。设备可能需要重新获取租约，当前 IP 不会立即改变。')
+    if (!this.deleting) {
+      Column() {
+        this.change('本地备注', this.originalNote || '无', this.draftNote() || '无')
+        this.divider()
+        this.change('本地名称', this.originalName || '未设置', this.alias.trim() || '未设置')
+        if (this.bindingChanged()) {
+          this.divider()
+          this.change('预留 IPv4', this.reserved, this.fixed ? this.ip : '动态分配')
+        }
+      }.deviceCard()
+    }
+    Text(this.reviewMessage())
       .fontSize(13).lineHeight(21).fontColor($r('app.color.wb_amber')).width('100%')
       .padding(12).borderRadius(12).backgroundColor($r('app.color.wb_sand'))
-    Button(this.saving ? '正在复核并保存…' : '确认写入并应用').width('100%').height(44)
-      .fontColor(Color.White).backgroundColor($r('app.color.wb_blue')).enabled(!this.saving).onClick(() => this.submit())
+    Button(this.saving ? '正在处理…' : this.deleting ? '确认删除设备' :
+      !this.bindingChanged() ? '确认保存到本机' : this.fixed ? '确认写入并应用' : '确认删除 DHCP 记录')
+      .width('100%').height(44).fontColor(Color.White)
+      .backgroundColor(this.deleting || (this.bindingChanged() && !this.fixed) ? $r('app.color.wb_red') : $r('app.color.wb_blue'))
+      .enabled(!this.saving).onClick(() => this.submit())
     Button('返回修改').width('100%').height(44).backgroundColor($r('app.color.wb_chip'))
       .fontColor($r('app.color.wb_ink')).enabled(!this.saving).onClick(() => this.closeEditor())
   }
@@ -478,17 +575,19 @@ export struct Devices {
         Stack() {
           AppIcon(Icon.Devices, 19, $r('app.color.wb_green'))
         }.width(34).height(34).borderRadius(10).backgroundColor($r('app.color.wb_mint'))
-        Text(this.client?.name || '未命名设备').layoutWeight(1).fontSize(15).fontWeight(FontWeight.Bold)
+        Text(deviceDisplayName(this.client)).layoutWeight(1).fontSize(15).fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.wb_ink')).wordBreak(WordBreak.BREAK_ALL)
       }.width('100%')
       Text(`${this.client?.online && !this.client?.missed ? '当前 IP' : '最近 IP'}　${this.client?.ip || '未知'}`)
         .fontSize(12).fontColor($r('app.color.wb_sub'))
       Text(`MAC　${this.client?.mac || ''}`).fontSize(12).fontColor($r('app.color.wb_sub'))
-      if (this.reserved && !this.ready) {
+      if (this.reserved && (!this.ready || this.deleting)) {
         Text(`预留地址　${this.reserved}`).fontSize(13).fontColor($r('app.color.wb_ink'))
-        Text(`路由器备注　${(this.saved ? this.note : this.originalNote) || '无'}`)
+      }
+      if (this.saved) {
+        Text(`本地备注　${this.note || '无'}`)
           .fontSize(13).fontColor($r('app.color.wb_ink')).wordBreak(WordBreak.BREAK_ALL)
-        Text(`DHCP 主机名　${(this.saved ? this.hostname : this.originalName) || '设备上报'}`)
+        Text(`本地名称　${this.alias || '未设置'}`)
           .fontSize(13).fontColor($r('app.color.wb_ink')).wordBreak(WordBreak.BREAK_ALL)
       }
     }.alignItems(HorizontalAlign.Start).width('100%').padding(12).borderRadius(16).backgroundColor($r('app.color.surface'))
@@ -499,7 +598,7 @@ export struct Devices {
     Scroll() {
       Column({ space: 10 }) {
         Row() {
-          Text(this.reviewed ? '确认写入路由器？' : '编辑设备').layoutWeight(1).fontSize(18)
+          Text(this.deleting ? '确认删除设备？' : this.reviewed ? '确认变更' : '编辑设备').layoutWeight(1).fontSize(18)
             .fontWeight(FontWeight.Bold).fontColor($r('app.color.wb_ink'))
           Button({ type: ButtonType.Circle }) {
             AppIcon(Icon.Close, 20, $r('app.color.wb_ink'))
@@ -507,10 +606,9 @@ export struct Devices {
             .accessibilityText(this.reviewed ? '返回修改' : '关闭编辑').onClick(() => this.closeEditor())
         }.width('100%')
         this.identity()
-        Text(this.ready && !this.reviewed ? `修改 ${this.nodeName} 的 DHCP 设置。LuCI 不一定显示路由器备注。` :
-          `${this.nodeName} · DHCP`).fontSize(13).lineHeight(21).fontColor($r('app.color.wb_sub'))
+        Text(this.nodeName).fontSize(13).lineHeight(21).fontColor($r('app.color.wb_sub'))
         if (this.loading) {
-          Text('正在读取 DHCP 配置并核对权限…').fontSize(13).fontColor($r('app.color.wb_sub'))
+          Text('正在读取 DHCP 配置…').fontSize(13).fontColor($r('app.color.wb_sub'))
         } else if (this.ready) {
           if (this.reviewed) {
             this.review()
