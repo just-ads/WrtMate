@@ -3,21 +3,87 @@ import { preferences } from '@kit.ArkData'
 import { openClashDashboard, Dashboard } from './OpenClash'
 import { webview, WebNetErrorList } from '@kit.ArkWeb'
 import { picker } from '@kit.CoreFileKit'
+import { foreground } from '../Foreground'
 import { AppIcon, Icon, serviceIcon } from '../components/AppIcon'
 import { readCredential } from '../data/Vault'
 import { ScanSession } from '../network/ScanSession'
-import { Credential, ServiceEndpoint, themeColor } from '../model/Types'
+import { Credential, ServiceEndpoint, themeColor, uid } from '../model/Types'
 import { BASIC_FORBIDDEN, BASIC_REJECTED } from '../network/Probe'
 import { clearSiteCookies, detectLogin, narrowTables, prelogin, restrictRequests, sameOrigin,
-  submitLogin, targetUrl, tokenSetup } from './AuthEngine'
+  dashboardSetup, submitLogin, targetUrl, tokenSetup } from './AuthEngine'
 import { certificateDetails } from './Certificate'
+import { management, ManagementAccess, AuthStep, WAN_HTTP_UNCONFIRMED } from './OpenWrtAuthManager'
+import { authTrace } from './AuthTrace'
+import { PinInfo } from './ManagementTrust'
+import { ManagementSheet } from './ManagementSheet'
+import { installBridge, managementUrl } from './WebSessionBridge'
 
 const FAILURE = '自动登录失败，请检查凭据或手动登录'
 const AUTH_REQUIRED = '已连接，需要认证'
 const LIMIT = 2
 
+// ArkWeb pauses JavaScript timers globally. A different controller may be the
+// first one attached after returning to the foreground.
+let webTimersPaused = false
+
+function syncWebTimers(): void {
+  if (webTimersPaused === !foreground.active) {
+    return
+  }
+  try {
+    if (foreground.active) {
+      webview.WebviewController.resumeAllTimers()
+    } else {
+      webview.WebviewController.pauseAllTimers()
+    }
+    webTimersPaused = !foreground.active
+  } catch (error) {
+    console.warn(`无法切换网页定时器状态：${(error as Error).message}`)
+  }
+}
+
+class PageTimer {
+  private handle: number = -1
+  private task?: () => void
+  private delay: number = 0
+
+  schedule(delay: number, task: () => void): void {
+    this.pause()
+    this.task = task
+    this.delay = delay
+    this.resume()
+  }
+
+  pause(): void {
+    clearTimeout(this.handle)
+    this.handle = -1
+  }
+
+  resume(): void {
+    if (!foreground.active || !this.task || this.handle !== -1) {
+      return
+    }
+    const handle = setTimeout(() => {
+      if (foreground.active && this.handle === handle) {
+        const task = this.task
+        this.handle = -1
+        this.task = undefined
+        task?.()
+      }
+    }, this.delay)
+    this.handle = handle
+  }
+
+  cancel(): void {
+    this.pause()
+    this.task = undefined
+  }
+}
+
 @Component
 export struct WebPanel {
+  @Prop nodeName: string
+  @Prop bottomInset: number
   @Prop service: ServiceEndpoint
   @Prop services: ServiceEndpoint[]
   @Prop channel: string
@@ -32,6 +98,15 @@ export struct WebPanel {
   @State private progress: number = 0
   @State private masked: boolean = false
   @State private error: string = ''
+  @State private loginSheet: boolean = false
+  @State private pin: PinInfo | undefined = undefined
+  @State private busy: boolean = false
+  @State private authError: string = ''
+  @State private suspended: boolean = false
+  @State private resolvingDashboard: boolean = false
+  private access?: ManagementAccess
+  private explicit: boolean = false
+  private legacyScript: boolean = false
   private controller: webview.WebviewController = new webview.WebviewController()
   private origin: string = ''
   private attached: boolean = false
@@ -41,24 +116,50 @@ export struct WebPanel {
   private documentId: number = 0
   private attempts: number = 0
   private basicCredential?: Credential
-  private dashboard?: Dashboard
+  private dashboardPage: string = ''
+  private dashboardScripts: ScriptItem[] = []
+  private pendingDashboard: boolean = false
   private warned: boolean = false
   private scriptAllowed: boolean | undefined = undefined
-  private maskTimer: number = -1
-  private checkTimer: number = -1
+  private maskTimer: PageTimer = new PageTimer()
+  private checkTimer: PageTimer = new PageTimer()
+  private pendingOpen?: number
+
+  private readonly visibilityChanged = (active: boolean): void => {
+    if (this.attached || this.pendingOpen !== undefined) {
+      syncWebTimers()
+    }
+    if (active) {
+      if (this.resolvingDashboard && this.pendingDashboard) {
+        this.prepareDashboard()
+      }
+      this.checkTimer.resume()
+      this.maskTimer.resume()
+      if (this.pendingOpen !== undefined) {
+        this.open(this.pendingOpen)
+      }
+    } else {
+      this.checkTimer.pause()
+      this.maskTimer.pause()
+    }
+  }
 
   aboutToAppear(): void {
+    foreground.subscribe(this.visibilityChanged)
     this.clean = this.fullscreen
     this.activeChannel = this.channel === 'lan' && this.service.lanUrl ? 'lan' : 'wan'
+    this.prepareDashboard()
   }
 
   aboutToDisappear(): void {
+    foreground.unsubscribe(this.visibilityChanged)
     this.disposed = true
+    this.detachManagement()
     this.requests.cancel()
-    this.dashboard = undefined
+    this.dashboardScripts = []
     this.basicCredential = undefined
-    clearTimeout(this.checkTimer)
-    clearTimeout(this.maskTimer)
+    this.checkTimer.cancel()
+    this.maskTimer.cancel()
   }
 
   private active(key: number): boolean {
@@ -72,7 +173,9 @@ export struct WebPanel {
   }
 
   private back(): void {
-    if (this.attached && this.controller.accessBackward()) {
+    if (this.loginSheet) {
+      this.cancelSheet()
+    } else if (this.attached && this.controller.accessBackward()) {
       this.error = ''
       this.controller.backward()
     } else {
@@ -81,12 +184,12 @@ export struct WebPanel {
   }
 
   private setLoginMask(show: boolean): void {
-    clearTimeout(this.maskTimer)
+    this.maskTimer.cancel()
     if (this.masked !== show) {
       this.getUIContext().animateTo({ duration: 160 }, () => { this.masked = show })
     }
     if (show) {
-      this.maskTimer = setTimeout(() => this.setLoginMask(false), 5000)
+      this.maskTimer.schedule(5000, () => this.setLoginMask(false))
     }
   }
 
@@ -101,7 +204,10 @@ export struct WebPanel {
   // Recreate the Web and history stack when changing origin. Old requests, file
   // pickers, AssetStore reads and callbacks must not affect the new session.
   private restart(channel: string, resetAuth: boolean): void {
-    clearTimeout(this.checkTimer)
+    this.detachManagement()
+    this.suspended = false
+    this.pendingOpen = undefined
+    this.checkTimer.cancel()
     this.setLoginMask(false)
     this.attached = false
     this.firstPage = true
@@ -109,7 +215,8 @@ export struct WebPanel {
     this.progress = 0
     this.error = ''
     this.origin = ''
-    this.dashboard = undefined
+    this.dashboardPage = ''
+    this.dashboardScripts = []
     this.basicCredential = undefined
     if (resetAuth || this.service.authType === 'basic_auth') {
       this.attempts = 0
@@ -119,80 +226,241 @@ export struct WebPanel {
     this.activeChannel = channel
     this.controller = new webview.WebviewController()
     this.generation++
+    this.prepareDashboard()
+  }
+
+  // ArkWeb installs document-start scripts when Web is created, before the SPA reads its route.
+  private async prepareDashboard(): Promise<void> {
+    if (this.service.builtinType !== 'mihomo' || this.service.authType !== 'token_secret') {
+      return
+    }
+    this.resolvingDashboard = true
+    this.pendingDashboard = !foreground.active
+    if (this.pendingDashboard) {
+      return
+    }
+    const key = this.generation
+    try {
+      const dashboard = await this.resolveDashboard(key)
+      if (!this.active(key) || !dashboard) {
+        return
+      }
+      const target = targetUrl(this.service, this.activeChannel)
+      this.dashboardPage = `${target.origin}/ui/${dashboard.name}/`
+      if (dashboard.secret !== undefined) {
+        // Never place a secret in loadUrl, a navigation request or an external browser URL.
+        this.dashboardPage += `#wrt-${uid()}`
+        this.dashboardScripts = [{ scriptRules: [target.origin],
+          script: dashboardSetup(target.origin, this.dashboardPage, dashboard.secret) }]
+      }
+    } catch {
+      if (this.active(key)) {
+        this.error = '无法初始化面板，请检查服务地址后重试'
+      }
+    } finally {
+      if (this.active(key)) {
+        this.resolvingDashboard = false
+      }
+    }
   }
 
   private async resolveDashboard(key: number): Promise<Dashboard | undefined> {
     const service = this.service
-    if (this.activeChannel !== 'lan' || service.source !== 'auto_discovered' ||
-      service.builtinType !== 'mihomo' || service.authType !== 'token_secret' || this.attempts !== 0) {
-      return undefined
-    }
-    const core = this.services.find((s: ServiceEndpoint) => s.source === 'core_luci' &&
-      s.routerId === service.routerId && !!s.lanUrl)
-    if (!core) {
-      return undefined
-    }
     try {
+      const panel = targetUrl(service, this.activeChannel)
+      const direct = /^\/ui\/(zashboard|metacubexd)\/$/.exec(panel.pathname)
+      if (direct && panel.href === panel.origin + panel.pathname) {
+        const manual = await readCredential(service.id)
+        return { name: direct[1], secret: manual?.secret || undefined }
+      }
+      if (this.activeChannel !== 'lan' || service.source !== 'auto_discovered' || this.attempts !== 0) {
+        return undefined
+      }
+      const core = this.services.find((s: ServiceEndpoint) => s.source === 'core_luci' &&
+        s.routerId === service.routerId && !!s.lanUrl)
+      if (!core) {
+        return undefined
+      }
       const luci = targetUrl(core, 'lan')
-      const panel = targetUrl(service, 'lan')
       if (luci.hostname !== panel.hostname || luci.protocol !== panel.protocol || panel.port !== '9090' ||
         panel.href !== `${panel.origin}/ui/` || !/^\/cgi-bin\/luci\/?$/.test(luci.pathname) ||
         !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(panel.hostname) ||
         !/^\d+\.\d+\.\d+\.\d+$/.test(panel.hostname)) {
         return undefined
       }
-      const manual = await readCredential(service.id)
-      if (manual?.secret || !this.active(key) ||
-        !/(^|;\s*)sysauth(?:_https?)?=[^;]+/.test(webview.WebCookieManager.fetchCookieSync(luci.href))) {
+      const manual = (await readCredential(service.id))?.secret ?? ''
+      const active = (): boolean => this.active(key) && foreground.active
+      if (!active()) {
+        return undefined
+      }
+      const access = await management.restoreExisting(core, 'lan', active)
+      if (!active() || !access) {
         return undefined
       }
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext
       const grants = await preferences.getPreferences(ctx, { name: 'openclash_grants' })
       const pair = `${luci.href}\n${panel.href}`
       const saved = await grants.get(service.id, '')
-      if (!this.active(key)) {
+      if (!active()) {
         return undefined
       }
-      if (saved !== pair) {
+      const metadata = `dashboard:${pair}`
+      if (saved !== pair && !(manual && saved === metadata)) {
         const result = await this.getUIContext().getPromptAction().showDialog({
-          title: '允许 OpenClash 免登？',
-          message: `使用 ${luci.origin} 的 LuCI 会话读取默认面板和密钥，交给 ${panel.origin}。仅在信任此网络和设备时允许。WrtMate 只记住授权，不保存密钥。`,
+          title: manual ? '允许读取 OpenClash 默认面板？' : '允许 OpenClash 免登？',
+          message: manual ? `使用 ${luci.origin} 的 LuCI 会话查询默认面板，使用你填写的密钥连接 ${panel.origin}，不读取 OpenClash 密钥。` :
+            `使用 ${luci.origin} 的 LuCI 会话读取默认面板和密钥，交给 ${panel.origin}。仅在信任此网络和设备时允许。WrtMate 只记住授权，不保存密钥。`,
           buttons: [{ text: '手动登录', color: $r('app.color.muted') },
             { text: '允许并记住', color: $r('app.color.action_text') }]
         })
-        if (!this.active(key) || result.index !== 1) {
+        if (!active() || result.index !== 1) {
           return undefined
         }
-        await grants.put(service.id, pair)
+        await grants.put(service.id, manual ? metadata : pair)
         await grants.flush()
       }
-      return await openClashDashboard(luci.origin, panel.port, this.requests, () => this.active(key))
+      return await openClashDashboard(luci.origin, panel.port, this.requests, active, access, manual)
     } catch {
       // A cancelled dialog or inaccessible credentials must leave manual login available.
       return undefined
     }
   }
 
+  private detachManagement(): void {
+    this.access?.observe(undefined)
+    this.access?.cancelLogin()
+    this.access = undefined
+    this.loginSheet = false
+    this.busy = false
+    this.authError = ''
+    this.pin = undefined
+    this.legacyScript = false
+  }
+
+  private suspend(message: string): void {
+    this.pendingOpen = undefined
+    this.checkTimer.cancel()
+    this.setLoginMask(false)
+    this.error = message
+    this.loginSheet = false
+    this.busy = false
+    this.attached = false
+    this.progress = 0
+    this.suspended = true
+    this.generation++
+    this.controller = new webview.WebviewController()
+  }
+
+  private cancelSheet(): void {
+    this.access?.cancelLogin()
+    this.suspend('已取消管理登录')
+  }
+
+  private async advance(key: number, task: Promise<AuthStep>): Promise<void> {
+    this.busy = true
+    this.authError = ''
+    try {
+      const result = await task
+      authTrace(`panel auth=${result.state} active=${this.active(key)}`)
+      if (!this.active(key) || !this.access) {
+        return
+      }
+      this.busy = false
+      this.setLoginMask(false)
+      if (result.state === 'login') {
+        this.suspend('请登录后访问管理页面')
+      } else if (result.state === 'manual' || result.state === 'verify') {
+        this.pin = result.pin
+        this.authError = result.message ?? ''
+        this.loginSheet = true
+      } else {
+        this.loginSheet = false
+        this.legacyScript = result.state === 'webOnly' && !this.access.connected() && this.service.authType === 'custom_js'
+        if (result.message) {
+          this.toast(result.message)
+        }
+        this.controller.loadUrl(this.access.page)
+      }
+    } catch (error) {
+      if (this.active(key)) {
+        this.busy = false
+        const message = (error as Error).message
+        if (this.loginSheet && !this.pin) {
+          this.authError = message
+        } else {
+          this.suspend(message)
+        }
+      }
+    }
+  }
+
+  private openManagement(key: number): void {
+    const explicit = this.explicit
+    this.explicit = false
+    const access = management.access(this.service, this.activeChannel)
+    authTrace('panel attach')
+    this.access = access
+    this.origin = access.origin
+    installBridge(this.controller, access.origin,
+      (href, method, type, body) => access.web(href, method, type, body),
+      () => foreground.active && this.active(key), (message: string) => {
+        if (this.active(key)) {
+          this.suspend(message)
+        }
+      })
+    this.attached = true
+    access.observe((reload: boolean, message: string) => {
+      authTrace(`panel auth event reload=${reload}`)
+      if (this.disposed || this.access !== access) {
+        return
+      }
+      if (reload) {
+        this.restart(this.activeChannel, false)
+      } else {
+        this.suspend(message)
+      }
+    })
+    this.setLoginMask(true)
+    this.advance(key, access.enter(explicit, true))
+  }
+
+  @Builder
+  private managementSheet() {
+    ManagementSheet({ nodeName: this.nodeName, origin: this.origin, pin: this.pin, busy: this.busy,
+      errorText: this.authError, bottomInset: this.bottomInset,
+      onCancel: () => this.cancelSheet(),
+      onTrust: () => {
+        if (!this.busy && this.access && this.pin) {
+          this.advance(this.generation, this.access.enter(true, true, this.pin))
+        }
+      },
+      onLogin: (username: string, password: string, save: boolean) => {
+        if (!this.busy && this.access && !this.pin) {
+          this.advance(this.generation, this.access.login(username, password, save))
+        }
+      } })
+  }
+
   private async open(key: number): Promise<void> {
     if (!this.active(key)) {
       return
     }
+    syncWebTimers()
+    if (!foreground.active) {
+      this.pendingOpen = key
+      return
+    }
+    this.pendingOpen = undefined
     try {
+      if (this.service.source === 'core_luci') {
+        this.openManagement(key)
+        return
+      }
       const target = targetUrl(this.service, this.activeChannel)
       this.origin = target.origin
       restrictRequests(this.controller, this.origin)
       this.attached = true
-      let page = target.href
-      if (this.service.builtinType === 'mihomo') {
-        const dashboard = await this.resolveDashboard(key)
-        if (!this.active(key)) {
-          return
-        }
-        if (dashboard) {
-          this.dashboard = dashboard
-          page = `${target.origin}/ui/${dashboard.name}/`
-        }
-      }
+      let page = this.dashboardPage || target.href
       if (this.service.authType === 'basic_auth') {
         // Have the first challenge ready to answer synchronously. Never add credentials to loadUrl.
         const value = await this.credential(key)
@@ -218,10 +486,11 @@ export struct WebPanel {
       if (this.active(key)) {
         this.controller.loadUrl(page)
       }
-    } catch {
+    } catch (error) {
       if (this.active(key)) {
         this.setLoginMask(false)
-        this.error = '无法安全打开此服务，请检查地址或系统 Web 组件。'
+        this.error = (error as Error).message === WAN_HTTP_UNCONFIRMED ? WAN_HTTP_UNCONFIRMED :
+          '无法安全打开此服务，请检查地址或系统 Web 组件。'
       }
     }
   }
@@ -249,7 +518,8 @@ export struct WebPanel {
     if (value === 'about:blank' && this.firstPage) {
       return false
     }
-    if (sameOrigin(this.origin, value)) {
+    if (sameOrigin(this.origin, value) && (this.service.source !== 'core_luci' || !request.isMainFrame() ||
+      managementUrl(this.origin, value))) {
       return false
     }
     if (request.isMainFrame()) {
@@ -260,7 +530,7 @@ export struct WebPanel {
   }
 
   private ssl(key: number, event: SslErrorEvent): void {
-    if (this.active(key) && this.service.trustSelfSignedCert && !event.isFatalError &&
+    if (this.service.source !== 'core_luci' && this.active(key) && this.service.trustSelfSignedCert && !event.isFatalError &&
       event.error === SslError.Untrusted && this.origin.startsWith('https://') &&
       sameOrigin(this.origin, event.url)) {
       event.handler.handleConfirm()
@@ -274,7 +544,7 @@ export struct WebPanel {
   }
 
   private async basic(key: number, event: OnHttpAuthRequestEvent): Promise<void> {
-    if (!this.active(key) || this.service.authType !== 'basic_auth' || !this.origin) {
+    if (this.service.source === 'core_luci' || !this.active(key) || this.service.authType !== 'basic_auth' || !this.origin) {
       event.handler.cancel()
       return
     }
@@ -352,16 +622,27 @@ export struct WebPanel {
       sameOrigin(this.origin, this.controller.getUrl())
   }
 
+  private canAuthenticate(key: number, doc: number): boolean {
+    if (!this.current(key, doc)) {
+      return false
+    }
+    if (!foreground.active) {
+      this.checkTimer.schedule(0, () => this.authenticate(key, doc))
+      return false
+    }
+    return true
+  }
+
   private async authenticate(key: number, doc: number): Promise<void> {
     const type = this.service.authType
     try {
-      if (!this.current(key, doc)) {
+      if (!this.canAuthenticate(key, doc)) {
         return
       }
       const luci = type === 'luci_form'
       if (luci || type === 'custom_js') {
         const login = await this.controller.runJavaScript(detectLogin(this.origin, luci))
-        if (!this.current(key, doc)) {
+        if (!this.canAuthenticate(key, doc)) {
           return
         }
         if (login !== 'true') {
@@ -376,23 +657,22 @@ export struct WebPanel {
         this.failLogin()
         return
       }
-      let credential = await this.credential(key)
-      if (!this.current(key, doc)) {
+      if (type === 'token_secret' && (this.dashboardPage || (this.service.builtinType === 'mihomo' &&
+        this.service.source === 'auto_discovered' && this.controller.getUrl() === `${this.origin}/ui/`))) {
         return
       }
-      const dashboard = this.dashboard
-      this.dashboard = undefined
-      if (type === 'token_secret' && !credential?.secret && dashboard?.secret !== undefined &&
-        this.controller.getUrl().startsWith(`${this.origin}/ui/${dashboard.name}/`)) {
-        credential = { username: '', password: '', secret: dashboard.secret, customLoginJs: '' }
-      } else if (!credential || (type === 'token_secret' && !credential.secret) ||
+      const credential = await this.credential(key)
+      if (!this.canAuthenticate(key, doc)) {
+        return
+      }
+      if (!credential || (type === 'token_secret' && !credential.secret) ||
         (luci && (!credential.username || !credential.password))) {
         this.setLoginMask(false)
         return
       }
       if (type === 'custom_js') {
         if (credential.customLoginJs.trim()) {
-          if (!await this.approveScript(key) || !this.current(key, doc)) {
+          if (!await this.approveScript(key) || !this.canAuthenticate(key, doc)) {
             return
           }
         } else if (this.service.builtinType !== 'lucky' || !credential.username || !credential.password) {
@@ -411,14 +691,14 @@ export struct WebPanel {
         this.failLogin()
       } else if (!luci) {
         // A single-page app may change views without a new onPageEnd event.
-        this.checkTimer = setTimeout(() => {
+        this.checkTimer.schedule(1600, () => {
           if (this.current(key, doc)) {
             this.setLoginMask(false)
             if (type === 'custom_js') {
               this.authenticate(key, doc)
             }
           }
-        }, 1600)
+        })
       }
     } catch {
       if (this.active(key) && this.documentId === doc) {
@@ -431,7 +711,7 @@ export struct WebPanel {
     if (!this.active(key) || !page || page === 'about:blank') {
       return
     }
-    clearTimeout(this.checkTimer)
+    this.checkTimer.cancel()
     this.documentId++
     if (!sameOrigin(this.origin, page)) {
       this.controller.stop()
@@ -463,9 +743,9 @@ export struct WebPanel {
         }
       }
     }
-    if (this.active(key) && doc === this.documentId) {
+    if (this.active(key) && doc === this.documentId && (this.service.source !== 'core_luci' || this.legacyScript)) {
       if (this.service.authType === 'custom_js') {
-        this.checkTimer = setTimeout(() => this.authenticate(key, doc), 350)
+        this.checkTimer.schedule(350, () => this.authenticate(key, doc))
       } else {
         this.authenticate(key, doc)
       }
@@ -493,6 +773,15 @@ export struct WebPanel {
   }
 
   private reauthenticate(): void {
+    if (this.service.source === 'core_luci') {
+      if (this.access && !this.suspended) {
+        this.access.logout().catch((error: Error) => this.toast(error.message))
+      } else {
+        this.explicit = true
+        this.restart(this.activeChannel, true)
+      }
+      return
+    }
     try {
       clearSiteCookies(targetUrl(this.service, this.activeChannel))
       this.restart(this.activeChannel, true)
@@ -548,7 +837,8 @@ export struct WebPanel {
       { value: '进入纯净全屏', action: () => { this.clean = true } },
       { value: lan ? '切换至公网' : '切换至内网', enabled: !!(lan ? this.service.wanUrl : this.service.lanUrl),
         action: () => this.restart(lan ? 'wan' : 'lan', true) },
-      { value: '清除 Cookie 并重登', action: () => { this.reauthenticate() } },
+      { value: this.service.source === 'core_luci' ? (this.suspended ? '登录' : '退出管理登录') : '清除 Cookie 并重登',
+        action: () => { this.reauthenticate() } },
       { value: '查看 SSL 证书详情', action: () => { this.certificate() } },
       { value: '在系统浏览器中打开', action: () => { this.external() } }
     ]
@@ -628,8 +918,10 @@ export struct WebPanel {
 
   @Builder
   private browser(key: number) {
-    Web({ src: '', controller: this.controller }).width('100%').height('100%')
-      .javaScriptAccess(true).domStorageAccess(true).fileAccess(true).mixedMode(MixedMode.None)
+    Web({ src: '', controller: this.controller,
+      incognitoMode: this.service.source === 'core_luci' || this.dashboardScripts.length > 0 }).width('100%').height('100%')
+      .javaScriptOnDocumentStart(this.dashboardScripts)
+      .javaScriptAccess(true).domStorageAccess(true).fileAccess(this.service.source !== 'core_luci').mixedMode(MixedMode.None)
       .multiWindowAccess(false).onConsole(() => true).onControllerAttached(() => { this.open(key) })
       .onOverrideUrlLoading((request) => this.intercept(key, request))
       .onLoadIntercept((event) => this.intercept(key, event.data))
@@ -650,7 +942,7 @@ export struct WebPanel {
         }
       })
       .onHttpErrorReceive((event) => {
-        if (!this.active(key) || this.service.authType !== 'basic_auth' || this.error ||
+        if (this.service.source === 'core_luci' || !this.active(key) || this.service.authType !== 'basic_auth' || this.error ||
           !event.request.isMainFrame() || !sameOrigin(this.origin, event.request.getRequestUrl())) {
           return
         }
@@ -662,6 +954,9 @@ export struct WebPanel {
         }
       })
       .onErrorReceive((event) => {
+        if (this.service.source === 'core_luci' && event.request.isMainFrame()) {
+          authTrace(`panel main error=${event.error.getErrorCode()} active=${this.active(key)} existingError=${!!this.error}`)
+        }
         if (this.active(key) && event.request.isMainFrame() && !this.error &&
           sameOrigin(this.origin, event.request.getRequestUrl()) &&
           event.error.getErrorCode() !== WebNetErrorList.ERR_ABORTED) {
@@ -678,7 +973,7 @@ export struct WebPanel {
         this.panelBar()
       }
       Stack({ alignContent: Alignment.BottomEnd }) {
-        ForEach([this.generation], (key: number) => {
+        ForEach(this.suspended || this.resolvingDashboard ? [] : [this.generation], (key: number) => {
           this.browser(key)
         }, (key: number) => key.toString())
         if (this.progress > 0 && this.progress < 100) {
@@ -687,8 +982,11 @@ export struct WebPanel {
         if (this.error) {
           Column({ space: 16 }) {
             Text(this.error).fontSize(15).textAlign(TextAlign.Center).fontColor($r('app.color.ink'))
-            Button('重试').backgroundColor($r('app.color.action_fill')).fontColor(Color.White)
-              .onClick(() => this.restart(this.activeChannel, false))
+            Button(this.suspended ? '登录' : '重试').backgroundColor($r('app.color.action_fill')).fontColor(Color.White)
+              .onClick(() => {
+                this.explicit = this.suspended
+                this.restart(this.activeChannel, false)
+              })
           }.width('100%').height('100%').padding(24).justifyContent(FlexAlign.Center)
           .backgroundColor($r('app.color.canvas'))
         }
@@ -700,5 +998,10 @@ export struct WebPanel {
         }
       }.width('100%').layoutWeight(1).clip(true)
     }.width('100%').height('100%').backgroundColor($r('app.color.canvas'))
+    .bindSheet($$this.loginSheet, this.managementSheet, { height: '75%', dragBar: true, showClose: false,
+      backgroundColor: $r('app.color.canvas'), onWillDismiss: (action: SheetDismiss) => {
+        this.cancelSheet()
+        action.dismiss()
+      } })
   }
 }

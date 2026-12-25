@@ -1,5 +1,4 @@
-import { webview } from '@kit.ArkWeb'
-import { rcp } from '@kit.RemoteCommunicationKit'
+import { ManagementAccess } from './OpenWrtAuthManager'
 import { ScanSession } from '../network/ScanSession'
 
 interface OpenClashStatus {
@@ -23,38 +22,18 @@ export function selectDashboard(info: OpenClashStatus): string | undefined {
 }
 
 async function query(origin: string, action: 'dashboard_type' | 'status', requests: ScanSession,
-  active: () => boolean): Promise<OpenClashStatus | undefined> {
+  active: () => boolean, access: ManagementAccess): Promise<OpenClashStatus | undefined> {
   try {
     if (requests.cancelled || !active()) {
       return undefined
     }
     const address = `${origin}/cgi-bin/luci/admin/services/openclash/${action}`
-    const name = origin.startsWith('https:') ? 'sysauth_https' : 'sysauth_http'
-    const cookies = webview.WebCookieManager.fetchCookieSync(address).split(';')
-      .map((pair: string) => pair.trim())
-      .filter((pair: string) => /^sysauth(?:_https?)?=[a-zA-Z0-9._~-]+$/.test(pair))
-    const cookie = cookies.find((pair: string) => pair.startsWith(`${name}=`)) ??
-      cookies.find((pair: string) => pair.startsWith('sysauth='))
-    if (!cookie) {
+    const response = await access.web(address, 'GET', '')
+    if (requests.cancelled || !active() || response.statusCode !== 200) {
       return undefined
     }
-    const session = rcp.createSession({
-      headers: { 'cookie': cookie },
-      requestConfiguration: { transfer: { autoRedirect: false, timeout: { connectMs: 1800, transferMs: 3500 } } }
-    })
-    const abort = (): void => { session.cancel() }
-    try {
-      requests.track(abort)
-      const response = await session.get(address)
-      if (requests.cancelled || !active() || response.statusCode !== 200) {
-        return undefined
-      }
-      const status = JSON.parse(response.toString() ?? '') as OpenClashStatus
-      return status && typeof status === 'object' ? status : undefined
-    } finally {
-      requests.untrack(abort)
-      session.close()
-    }
+    const status = JSON.parse(response.toString() ?? '') as OpenClashStatus
+    return status && typeof status === 'object' ? status : undefined
   } catch {
     return undefined
   }
@@ -66,8 +45,8 @@ export interface Dashboard {
 }
 
 export async function openClashDashboard(origin: string, port: string, requests: ScanSession,
-  active: () => boolean): Promise<Dashboard | undefined> {
-  const info = await query(origin, 'dashboard_type', requests, active)
+  active: () => boolean, access: ManagementAccess, manualSecret: string): Promise<Dashboard | undefined> {
+  const info = await query(origin, 'dashboard_type', requests, active, access)
   const name = info ? selectDashboard(info) : undefined
   if (!name) {
     return undefined
@@ -75,7 +54,10 @@ export async function openClashDashboard(origin: string, port: string, requests:
   if (name !== 'zashboard' && name !== 'metacubexd') {
     return { name }
   }
-  const status = await query(origin, 'status', requests, active)
+  if (manualSecret) {
+    return { name, secret: manualSecret }
+  }
+  const status = await query(origin, 'status', requests, active, access)
   if (!status || String(status.cn_port) !== port || typeof status.dase !== 'string' ||
     (typeof status.cn_port !== 'string' && typeof status.cn_port !== 'number')) {
     return { name }

@@ -177,17 +177,34 @@ export function submitLogin(origin: string, luci: boolean, credential: Credentia
     return true;`)
 }
 
-export function tokenSetup(origin: string, secret: string): string {
-  // A temporary same-document setup fragment: no query, request header, persistent
-  // storage, external browser URL or additional history entry contains the token.
-  return guarded(origin, `
-    const previous = location.href;
-    const setup = new URL(previous);
+function setupFragment(secret: string): string {
+  return `
+    const setup = new URL(location.href);
     const params = new URLSearchParams({hostname:location.hostname,
       port:location.port || (location.protocol === 'https:' ? '443' : '80'),
       protocol:location.protocol.slice(0,-1),secret:${JSON.stringify(secret)}});
     setup.hash = '/setup?' + params.toString();
-    history.replaceState(history.state,'',setup.href);
+    history.replaceState(history.state,'',setup.href);`
+}
+
+// Zashboard reads the fragment on setup component creation, MetaCubeXD on mount.
+// Only the marked initial top-level document may receive this one navigation's setup.
+export function dashboardSetup(origin: string, launch: string, secret: string): string {
+  return guarded(origin, `
+    if (location.href !== ${JSON.stringify(launch)}) return false;
+    ${setupFragment(secret)}
+    const clean = () => {
+      if (location.href === setup.href) history.replaceState(history.state,'',location.pathname + '#/setup');
+    };
+    window.addEventListener('load', () => setTimeout(clean, 1000), {once:true});
+    window.addEventListener('pagehide', clean, {once:true});
+    return true;`)
+}
+
+export function tokenSetup(origin: string, secret: string): string {
+  return guarded(origin, `
+    const previous = location.href;
+    ${setupFragment(secret)}
     dispatchEvent(new HashChangeEvent('hashchange',{oldURL:previous,newURL:setup.href}));
     setTimeout(() => {
       if (location.href === setup.href) history.replaceState(history.state,'',previous);
