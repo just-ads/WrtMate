@@ -1,8 +1,17 @@
 import { Configuration, ConfigurationConstant, UIAbility } from '@kit.AbilityKit'
 import { window } from '@kit.ArkUI'
 import { resourceManager } from '@kit.LocalizationKit'
+import { foreground } from '../Foreground'
 
 export default class EntryAbility extends UIAbility {
+  onForeground(): void {
+    foreground.setAbility(true)
+  }
+
+  onBackground(): void {
+    foreground.setAbility(false)
+  }
+
   onWindowStageCreate(stage: window.WindowStage): void {
     this.updateStatusBar(stage, this.context.config)
     stage.loadContent('pages/Index')
