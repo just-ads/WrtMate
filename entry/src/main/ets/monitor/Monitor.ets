@@ -344,7 +344,6 @@ export struct Monitor {
     this.fact('IPv4', () => this.address(this.reading.ipv4, '•••.•••.•••.••'))
     this.fact('IPv6', () => this.address(this.reading.ipv6, '••••:••••:••::••'))
     this.fact('累计接收 / 发送', () => `${this.reading.received} / ${this.reading.sent}`)
-    this.note(() => '自接口计数器上次重置以来')
     this.fact('连接跟踪', () => `${this.reading.connections} / ${this.reading.limit}`)
   }
 

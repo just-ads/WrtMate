@@ -316,8 +316,6 @@ export struct Home {
     Column({ space: 14 }) {
       Image($r('app.media.app_icon')).width(76).height(76).borderRadius(23)
       Text('连接你的第一台路由器').fontSize(21).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-      Text('填写 OpenWrt 管理地址，即可打开 LuCI，\n并自动发现 Mihomo 和 Lucky 面板。')
-        .fontSize(14).lineHeight(22).textAlign(TextAlign.Center).fontColor($r('app.color.muted'))
       Button('添加路由器').width('100%').height(46).margin({ top: 12 })
         .backgroundColor($r('app.color.action_fill')).fontColor(Color.White)
         .onClick(this.onAdd)

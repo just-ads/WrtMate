@@ -115,8 +115,10 @@ export struct Settings {
         Column({ space: 4 }) {
           Text(this.choice === 'timeout' ? '内网探测超时阈值' : '主题外观')
             .fontSize(19).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
-          Text(this.choice === 'timeout' ? '超时后尝试公网地址' : '选择应用的显示模式')
-            .fontSize(13).fontColor($r('app.color.muted'))
+          if (this.choice === 'timeout') {
+            Text('超时后尝试公网地址')
+              .fontSize(13).fontColor($r('app.color.muted'))
+          }
         }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         Button({ type: ButtonType.Circle }) {
           AppIcon(Icon.Close, 22, $r('app.color.muted'))
@@ -283,7 +285,6 @@ export struct Settings {
         Row({ space: 10 }) {
           Column({ space: 3 }) {
             Text('生物识别启动锁').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-            Text('启动时验证人脸或指纹').fontSize(12).fontColor($r('app.color.muted'))
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           Toggle({ type: ToggleType.Switch, isOn: this.state.settings.biometric })
             .selectedColor($r('app.color.brand')).hitTestBehavior(HitTestMode.None).focusable(false)

@@ -600,8 +600,9 @@ export struct Terminal {
           this.description('已保留原信任记录。连接已停止，请核实设备身份后再连接。')
           this.primary('重新核验', () => this.review())
         } else if (this.phase === Phase.Empty || this.phase === Phase.Failed) {
-          this.description(this.phase === Phase.Empty ? '仅终端需要独立的 SSH 配置。监控、设备和日志通过 RPC 访问。' :
-            '请检查用户名和密码后重试。')
+          if (this.phase === Phase.Failed) {
+            this.description('请检查用户名和密码后重试。')
+          }
           this.primary('去配置', () => this.configure())
         } else {
           if (this.phase === Phase.Storage) {
