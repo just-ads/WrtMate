@@ -1,5 +1,6 @@
-import { AuthType, Credential, RouterProfile, ServiceEndpoint, ThemeColorKey, normalizeUrl, themeColor, uid, withPort } from '../model/Types'
-import { readCredential } from '../data/Vault'
+import { AuthType, BasicPair, Credential, RouterProfile, ServiceEndpoint, ThemeColorKey, normalizeUrl, themeColor, uid,
+  withPort } from '../model/Types'
+import { readCredential, readManagement } from '../data/Vault'
 import { AppIcon, Icon } from '../components/AppIcon'
 import { probe, probeBasic, ProbeResult } from '../network/Probe'
 import { ScanSession } from '../network/ScanSession'
@@ -57,6 +58,11 @@ export struct Editor {
   @State private trust: boolean = false
   @State private username: string = ''
   @State private password: string = ''
+  @State private lanEnabled: boolean = false
+  @State private wanEnabled: boolean = false
+  @State private lanBasic: BasicPair = { username: '', password: '' }
+  @State private wanBasic: BasicPair = { username: '', password: '' }
+  @State private scriptLogin: BasicPair = { username: '', password: '' }
   @State private secret: string = ''
   @State private script: string = ''
   @State private notice: string = ''
@@ -78,8 +84,8 @@ export struct Editor {
     this.color = this.service.themeColor
     this.auth = this.service.authType
     this.useBuiltinJs = this.service.builtinType === 'lucky'
-    this.trust = this.service.trustSelfSignedCert
-    if (this.editing() && this.service.id && this.auth !== 'none') {
+    this.trust = !this.nodeMode && this.service.trustSelfSignedCert
+    if (this.editing() && this.service.id && (this.nodeMode || this.auth !== 'none')) {
       this.loadCredential()
     }
   }
@@ -93,6 +99,11 @@ export struct Editor {
   private clearCredential(): void {
     this.username = ''
     this.password = ''
+    this.lanEnabled = false
+    this.wanEnabled = false
+    this.lanBasic = { username: '', password: '' }
+    this.wanBasic = { username: '', password: '' }
+    this.scriptLogin = { username: '', password: '' }
     this.secret = ''
     this.script = ''
   }
@@ -102,10 +113,23 @@ export struct Editor {
     this.error = ''
     this.notice = '正在读取加密凭据…'
     try {
-      const value = await readCredential(this.service.id)
+      const value = this.nodeMode ? await readManagement(this.service) : await readCredential(this.service.id)
       if (value && this.active) {
         this.username = value.username
         this.password = value.password
+        if (this.nodeMode) {
+          if (value.lanBasic) {
+            this.lanBasic = value.lanBasic
+            this.lanEnabled = true
+          }
+          if (value.wanBasic) {
+            this.wanBasic = value.wanBasic
+            this.wanEnabled = true
+          }
+          if (value.scriptLogin) {
+            this.scriptLogin = value.scriptLogin
+          }
+        }
         this.secret = value.secret
         this.script = value.customLoginJs
         this.useBuiltinJs = this.service.builtinType === 'lucky' && !this.script.trim()
@@ -171,8 +195,66 @@ export struct Editor {
     }
   }
 
-  private check(address: string): Promise<ProbeResult> {
-    return this.auth === 'basic_auth' ? probeBasic(address, this.requests) : probe(address, 3000, this.requests)
+  private confirmedWanHttp(address: string): boolean {
+    return this.editing() && this.service.routerId === this.router.id &&
+      this.service.wanUrl === address && this.service.confirmedWanHttpUrl === address
+  }
+
+  private wanHttpWarning(): string {
+    return '公网 HTTP 使用明文传输，账号密码、Cookie 和管理数据可能被窃听或篡改。建议改用 HTTPS。'
+  }
+
+  private confirmHttpTest(address: string): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      this.getUIContext().showAlertDialog({
+        title: '确认公网 HTTP 测试风险',
+        message: `公网管理地址：${address}\n${this.wanHttpWarning()}`,
+        primaryButton: { value: '取消', defaultFocus: true, action: () => resolve(false) },
+        secondaryButton: { value: '仅本次使用 HTTP 测试', action: () => resolve(true) },
+        cancel: () => resolve(false)
+      })
+    })
+  }
+
+  private async check(address: string, lan: boolean): Promise<ProbeResult | undefined> {
+    if (this.nodeMode && !lan && address.startsWith('http://') && !this.confirmedWanHttp(address)) {
+      if (!await this.confirmHttpTest(address) || !this.active) {
+        this.notice = ''
+        return undefined
+      }
+    }
+    const basic = this.nodeMode ? (lan ? this.lanEnabled : this.wanEnabled) : this.auth === 'basic_auth'
+    return basic ? probeBasic(address, this.requests) : probe(address, 3000, this.requests)
+  }
+
+  private nodeBasic(lan: boolean, required: boolean): BasicPair | undefined {
+    const pair = lan ? this.lanBasic : this.wanBasic
+    if (!(lan ? this.lanEnabled : this.wanEnabled)) {
+      return undefined
+    }
+    const label = lan ? '内网' : '公网'
+    if (!pair.username.trim() || !pair.password) {
+      if (required) {
+        this.error = `请填写${label} Basic Auth 用户名和密码，或关闭对应开关。`
+      }
+      return undefined
+    }
+    if (pair.username.includes(':')) {
+      this.error = `${label} Basic Auth 用户名不能包含冒号。`
+      return undefined
+    }
+    return { username: pair.username.trim(), password: pair.password }
+  }
+
+  private testCredential(lan: boolean): Credential | undefined {
+    if (!this.nodeMode) {
+      return this.auth === 'basic_auth' && this.username.trim() && this.password ? this.credential() : undefined
+    }
+    const pair = this.nodeBasic(lan, false)
+    if (!pair) {
+      return undefined
+    }
+    return { username: pair.username, password: pair.password, secret: '', customLoginJs: '' }
   }
 
   private confirmBasic(label: string, address: string): Promise<boolean> {
@@ -199,16 +281,24 @@ export struct Editor {
     this.busy = true
     this.notice = '连接中…'
     try {
+      let lan = !!urls.lan
       let address = urls.lan || urls.wan
-      let result = await this.check(address)
-      if (this.active && result.kind === 'offline' && urls.wan && address !== urls.wan) {
-        address = urls.wan
-        result = await this.check(address)
+      let result = await this.check(address, lan)
+      if (!result) {
+        return
       }
-      const label = address === urls.lan ? '内网' : '公网'
+      if (this.active && result.kind === 'offline' && urls.wan && address !== urls.wan) {
+        lan = false
+        address = urls.wan
+        result = await this.check(address, lan)
+        if (!result) {
+          return
+        }
+      }
+      const label = lan ? '内网' : '公网'
       // Authentication is separate from reachability. Never try another host after a challenge.
-      if (this.active && result.challenge && this.username.trim() && this.password) {
-        const value = this.credential()
+      if (this.active && result.challenge) {
+        const value = this.testCredential(lan)
         if (value && await this.confirmBasic(label, address) && this.active) {
           result = await probeBasic(address, this.requests, value)
         }
@@ -219,6 +309,45 @@ export struct Editor {
     } finally {
       this.busy = false
     }
+  }
+
+  private managementCredential(urls: Addresses): Credential | undefined {
+    if (!!this.username.trim() !== !!this.password) {
+      this.error = '请同时填写 LuCI 管理账号和密码，或全部留空以手动登录。'
+      return undefined
+    }
+    if ((this.lanEnabled && !urls.lan) || (this.wanEnabled && !urls.wan)) {
+      this.error = '请填写对应的管理地址，或关闭该通道的 Basic Auth。'
+      return undefined
+    }
+    const value: Credential = {
+      managementVersion: 1, username: this.username.trim(), password: this.password,
+      secret: this.secret.trim(), customLoginJs: this.script.trim() ? this.script : ''
+    }
+    value.lanBasic = this.nodeBasic(true, true)
+    if (this.error) {
+      return undefined
+    }
+    value.wanBasic = this.nodeBasic(false, true)
+    if (this.error) {
+      return undefined
+    }
+    if (this.scriptLogin.username.trim() || this.scriptLogin.password) {
+      if (!value.customLoginJs || !this.scriptLogin.username.trim() || !this.scriptLogin.password) {
+        this.error = '请同时填写旧网页脚本、脚本用户名和密码，或清空脚本账号和密码。'
+        return undefined
+      }
+      value.scriptLogin = { username: this.scriptLogin.username.trim(), password: this.scriptLogin.password }
+    }
+    if ((value.customLoginJs || value.secret) && ((urls.lan && urls.lan !== this.service.lanUrl) ||
+      (urls.wan && urls.wan !== this.service.wanUrl))) {
+      this.error = '旧网页脚本或 Token 仅限原地址使用，请先清空旧网页凭据再修改地址。'
+      return undefined
+    }
+    if (!value.username && !value.lanBasic && !value.wanBasic && !value.customLoginJs && !value.secret) {
+      return undefined
+    }
+    return value
   }
 
   private credential(): Credential | undefined {
@@ -262,6 +391,18 @@ export struct Editor {
     return value
   }
 
+  private managementTargets(urls: Addresses, value?: Credential): string {
+    const targets: string[] = []
+    if (urls.lan) {
+      targets.push(`内网${value?.lanBasic ? '（启用内网 Basic Auth）' : ''}：${urls.lan}`)
+    }
+    if (urls.wan) {
+      targets.push(`公网${value?.wanBasic ? '（启用公网 Basic Auth）' : ''}：${urls.wan}`)
+    }
+    const warning = urls.lan.startsWith('http://') ? '\n内网 HTTP 为明文传输，仅在可信网络中使用。' : ''
+    return `保存的 LuCI 管理账号和密码将用于以下地址，Basic Auth 仅用于各自通道。请确认地址可信：\n${targets.join('\n')}${warning}`
+  }
+
   private save(): void {
     if (this.busy || this.readFailed) {
       return
@@ -275,30 +416,40 @@ export struct Editor {
     if (!urls) {
       return
     }
-    const value = this.credential()
+    const value = this.nodeMode ? this.managementCredential(urls) : this.credential()
     if (this.error) {
       return
     }
+    const nodeAuth: AuthType = value?.customLoginJs ? 'custom_js' : (value?.secret ? 'token_secret' : 'luci_form')
     const draft: ServiceEndpoint = {
       id: this.service.id || uid(), routerId: this.router.id,
       name: this.nodeMode ? this.service.name : name,
       source: this.service.source, builtinType: this.service.builtinType,
       iconKey: this.service.iconKey, themeColor: this.color,
-      lanUrl: urls.lan, wanUrl: urls.wan, authType: this.auth,
+      lanUrl: urls.lan, wanUrl: urls.wan, authType: this.nodeMode ? nodeAuth : this.auth,
       trustSelfSignedCert: this.trust,
       pinned: this.service.source === 'auto_discovered' || this.service.pinned,
       sortOrder: this.service.sortOrder
     }
     const routerName = this.nodeMode ? name : this.router.name
     const changed = urls.lan !== this.service.lanUrl || urls.wan !== this.service.wanUrl
-    if (this.editing() && changed && (value || this.trust)) {
+    const wanHttp = this.nodeMode && urls.wan.startsWith('http://')
+    const needsWarning = wanHttp && !this.confirmedWanHttp(urls.wan)
+    if (wanHttp && !needsWarning) {
+      draft.confirmedWanHttpUrl = urls.wan
+    }
+    if (needsWarning || (changed && (this.nodeMode || (this.editing() && (value || this.trust))))) {
       // Confirm the exact snapshot to be saved, including newly added WAN destinations.
       const targets = urls.wan ? `${urls.lan}\n${urls.wan}` : urls.lan
       this.getUIContext().showAlertDialog({
-        title: '管理地址已改变',
-        message: `保存后，免登凭据、脚本或证书信任设置将用于以下地址。请确认它们均由你信任的主机提供：\n${targets}`,
+        title: needsWarning ? '确认公网 HTTP 风险及管理地址' : (this.nodeMode ? '确认管理凭据适用地址' : '管理地址已改变'),
+        message: this.nodeMode ? (needsWarning ? `${this.wanHttpWarning()}\n` : '') + this.managementTargets(urls, value) :
+          `保存后，免登凭据、脚本或证书信任设置将用于以下地址。请确认它们均由你信任的主机提供：\n${targets}`,
         primaryButton: { value: '返回检查', action: () => {} },
-        secondaryButton: { value: '确认并保存', action: () => {
+        secondaryButton: { value: needsWarning ? '接受风险并保存 HTTP' : '确认并保存', action: () => {
+          if (needsWarning) {
+            draft.confirmedWanHttpUrl = urls.wan
+          }
           this.commit(() => this.onSave(routerName, draft, value), false)
         } }
       })
@@ -409,7 +560,7 @@ export struct Editor {
       this.field(() => this.lan, this.nodeMode ? 'http://192.168.1.1' : ':5244 或完整的 HTTP(S) 地址', false,
         (text: string) => { this.lan = text })
       if (this.nodeMode) {
-        Text('内外网至少填写一个地址。内网默认 HTTP，公网默认 HTTPS。仅在可信网络中使用 HTTP。')
+        Text('内外网至少填写一个地址。内网默认 HTTP，公网默认 HTTPS。公网使用 HTTP 须明确填写 http:// 并确认风险。仅在可信网络中使用 HTTP。')
           .fontSize(12).fontColor($r('app.color.muted'))
       } else if (this.router.lanHost) {
         Text(`仅填 :端口/路径 时沿用 ${this.router.lanHost} 的协议和主机`)
@@ -426,9 +577,83 @@ export struct Editor {
   }
 
   @Builder
+  private basicFields(lan: boolean) {
+    Row() {
+      this.label(lan ? '内网 Basic Auth' : '公网 Basic Auth')
+      Blank()
+      Toggle({ type: ToggleType.Switch, isOn: lan ? this.lanEnabled : this.wanEnabled })
+        .selectedColor($r('app.color.brand')).accessibilityText(lan ? '内网 Basic Auth' : '公网 Basic Auth')
+        .onChange((enabled: boolean) => {
+          if (lan) {
+            this.lanEnabled = enabled
+          } else {
+            this.wanEnabled = enabled
+          }
+          this.resetFeedback()
+        })
+    }.width('100%')
+    if (lan ? this.lanEnabled : this.wanEnabled) {
+      this.field(() => lan ? this.lanBasic.username : this.wanBasic.username,
+        lan ? '内网 Basic Auth 用户名' : '公网 Basic Auth 用户名', false, (text: string) => {
+          if (lan) {
+            this.lanBasic.username = text
+          } else {
+            this.wanBasic.username = text
+          }
+        })
+      this.field(() => lan ? this.lanBasic.password : this.wanBasic.password,
+        lan ? '内网 Basic Auth 密码' : '公网 Basic Auth 密码', true, (text: string) => {
+          if (lan) {
+            this.lanBasic.password = text
+          } else {
+            this.wanBasic.password = text
+          }
+        })
+    }
+  }
+
+  @Builder
+  private scriptField() {
+    Text('脚本可用 username 和 password 变量，请勿把密码直接写入代码。')
+      .fontSize(12).fontColor($r('app.color.muted'))
+    TextArea({ text: this.script, placeholder: '仅输入你信任的自动登录 JavaScript' })
+      .width('100%').height(128).fontSize(14).fontFamily('monospace').borderRadius(10)
+      .fontColor($r('app.color.ink')).backgroundColor($r('app.color.canvas'))
+      .placeholderColor($r('app.color.muted')).enableAutoFill(false)
+      .onChange((text: string) => {
+        this.script = text
+        this.resetFeedback()
+      })
+  }
+
+  @Builder
+  private managementCard() {
+    Column({ space: 10 }) {
+      this.label('LuCI 管理账号和密码')
+      Text('内外网共用管理账号，留空则手动登录。凭据保存在 AssetStore。')
+        .fontSize(12).fontColor($r('app.color.muted'))
+      this.field(() => this.username, 'LuCI 管理账号', false, (text: string) => { this.username = text })
+      this.field(() => this.password, 'LuCI 管理密码', true, (text: string) => { this.password = text })
+      this.basicFields(true)
+      this.basicFields(false)
+      if (this.auth === 'custom_js') {
+        this.label('旧自定义 JS · 仅用于原网页，不用于管理登录')
+        this.field(() => this.scriptLogin.username, '脚本用户名', false,
+          (text: string) => { this.scriptLogin.username = text })
+        this.field(() => this.scriptLogin.password, '脚本密码', true,
+          (text: string) => { this.scriptLogin.password = text })
+        this.scriptField()
+      } else if (this.auth === 'token_secret') {
+        this.label('旧 Token · 仅用于原网页，不用于管理登录')
+        this.field(() => this.secret, 'Token / Secret', true, (text: string) => { this.secret = text })
+      }
+    }.alignItems(HorizontalAlign.Start).formCard()
+  }
+
+  @Builder
   private loginCard() {
     Column({ space: 10 }) {
-      this.label(this.nodeMode ? 'LuCI 免登方式' : '免登方式')
+      this.label('免登方式')
       Flex({ wrap: FlexWrap.Wrap }) {
         ForEach(METHODS, (method: AuthType, index: number) => {
           Button(METHOD_NAMES[index]).fontSize(13).height(36).margin({ right: 6, bottom: 6 })
@@ -468,16 +693,7 @@ export struct Editor {
         }.width('100%')
       }
       if (this.auth === 'custom_js' && !this.useBuiltinJs) {
-        Text('脚本可用 username 和 password 变量，请勿把密码直接写入代码。')
-          .fontSize(12).fontColor($r('app.color.muted'))
-        TextArea({ text: this.script, placeholder: '仅输入你信任的自动登录 JavaScript' })
-          .width('100%').height(128).fontSize(14).fontFamily('monospace').borderRadius(10)
-          .fontColor($r('app.color.ink')).backgroundColor($r('app.color.canvas'))
-          .placeholderColor($r('app.color.muted')).enableAutoFill(false)
-          .onChange((text: string) => {
-            this.script = text
-            this.resetFeedback()
-          })
+        this.scriptField()
       }
       Row({ space: 8 }) {
         Text('信任此主机的自签名 SSL 证书').layoutWeight(1).fontSize(14).fontColor($r('app.color.ink'))
@@ -534,7 +750,11 @@ export struct Editor {
           }
           this.identityCard()
           this.addressCard()
-          this.loginCard()
+          if (this.nodeMode) {
+            this.managementCard()
+          } else {
+            this.loginCard()
+          }
         }.width('100%').padding({ left: 16, right: 16, bottom: 16 })
         .enabled(!this.busy && !this.readFailed)
       }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto)
