@@ -108,6 +108,7 @@ export struct TerminalScreen {
               this.onSend('\r')
             })
         }.width('100%').padding({ left: 14, right: 14 })
+          .onTouch((event: TouchEvent) => event.stopPropagation())
       }.layoutWeight(1).width('100%').backgroundColor('#101A2C').borderRadius(18).clip(true)
       Scroll() {
         Row({ space: 5 }) {
@@ -122,6 +123,7 @@ export struct TerminalScreen {
           this.shortcut('退格', '退格', '\x7f')
         }
       }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
+        .onTouch((event: TouchEvent) => event.stopPropagation())
         .onAreaChange((_old: Area, area: Area) => { this.keyWidth = Math.max(40, (Number(area.width) - 25) / 7) })
     }.width('100%').height('100%')
   }

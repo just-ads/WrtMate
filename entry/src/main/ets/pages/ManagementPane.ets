@@ -18,6 +18,8 @@ export struct ManagementPane {
   @Prop networkTick: number = 0
   @Prop bottomInset: number = 0
   @Prop @Watch('demand') tab: string = 'monitor'
+  @Prop preview: string = ''
+  @Prop previewX: number = 0
   @Prop @Watch('demand') foreground: boolean = false
   @Prop @Watch('account') accountTick: number = 0
   onDevices: () => void = () => {}
@@ -294,7 +296,14 @@ export struct ManagementPane {
   @Builder
   content() {
     if (!this.ready && !this.summary) {
-      this.gate()
+      Stack() {
+        if (this.tab !== 'ssh') {
+          this.gate()
+        }
+        if (this.preview !== '' && this.preview !== 'ssh') {
+          Column() { this.gate() }.width('100%').translate({ x: this.previewX })
+        }
+      }.width('100%')
     } else if (!this.ready) {
       Row({ space: 10 }) {
         Text(this.busy ? '正在核验管理会话…' : this.message || '等待管理登录')
@@ -311,23 +320,33 @@ export struct ManagementPane {
       Stack() {
         Column() {
           Monitor({ access: this.access!, active: this.foreground && this.tab === 'monitor', onDevices: this.onDevices })
-        }.width('100%').height('100%').visibility(this.tab === 'monitor' ? Visibility.Visible : Visibility.None)
-        if (this.visitedDevices) {
+        }.width('100%').height('100%')
+          .visibility(this.tab === 'monitor' || this.preview === 'monitor' ? Visibility.Visible : Visibility.None)
+          .translate({ x: this.preview === 'monitor' ? this.previewX : 0 })
+        if (this.visitedDevices || this.preview === 'devices') {
           Column() {
             Devices({ access: this.access!, active: this.foreground && this.tab === 'devices', nodeName: this.nodeName,
               networkTick: this.networkTick, bottomInset: this.bottomInset })
-          }.width('100%').height('100%').visibility(this.tab === 'devices' ? Visibility.Visible : Visibility.None)
+          }.width('100%').height('100%')
+            .visibility(this.tab === 'devices' || this.preview === 'devices' ? Visibility.Visible : Visibility.None)
+            .translate({ x: this.preview === 'devices' ? this.previewX : 0 })
         }
         Column() {
           Logs({ access: this.access!, active: this.foreground && this.tab === 'logs' })
-        }.width('100%').height('100%').visibility(this.tab === 'logs' ? Visibility.Visible : Visibility.None)
+        }.width('100%').height('100%')
+          .visibility(this.tab === 'logs' || this.preview === 'logs' ? Visibility.Visible : Visibility.None)
+          .translate({ x: this.preview === 'logs' ? this.previewX : 0 })
       }.width('100%').height('100%')
     }
   }
 
   build() {
     Column() {
-      Column() { this.content() }.width('100%').visibility(this.tab === 'ssh' ? Visibility.None : Visibility.Visible)
+      // Keep tab visibility updates from rebinding the session sheet during dismissal.
+      Column() {
+        Column() { this.content() }.width('100%')
+          .visibility(this.tab === 'ssh' && this.preview === '' ? Visibility.None : Visibility.Visible)
+      }.width('100%')
         .bindSheet($$this.showAccount, this.sessionSheet, { height: SheetSize.FIT_CONTENT, preferType: SheetType.BOTTOM,
           dragBar: true, showClose: false, backgroundColor: $r('app.color.canvas') })
     }.width('100%').height(this.summary ? 'auto' : '100%').padding({ bottom: this.summary ? 0 : this.bottomInset })

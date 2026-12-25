@@ -208,6 +208,7 @@ struct LogFeed {
           .placeholderColor($r('app.color.wb_sub')).accessibilityText('筛选日志')
           .onChange((value: string) => { this.keyword = value })
       }.width('100%').padding({ left: 14, right: 14 }).borderRadius(24).backgroundColor($r('app.color.surface'))
+        .onTouch((event: TouchEvent) => event.stopPropagation())
       List({ scroller: this.list }) {
         if (this.matches().length > 0) {
           ForEach(this.matches(), (item: LogRecord) => {
