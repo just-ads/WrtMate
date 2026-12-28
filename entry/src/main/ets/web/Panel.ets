@@ -1084,6 +1084,7 @@ export struct WebPanel {
   private browser(key: number) {
     Web({ src: '', controller: this.controller,
       incognitoMode: this.service.source === 'core_luci' }).width('100%').height('100%')
+      .darkMode(WebDarkMode.Auto)
       .javaScriptOnDocumentStart(this.dashboardScripts)
       .javaScriptAccess(true).domStorageAccess(true).fileAccess(this.service.source !== 'core_luci').mixedMode(MixedMode.None)
       .multiWindowAccess(false).onConsole(() => true).onControllerAttached(() => { this.open(key) })
