@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit'
 import { preferences } from '@kit.ArkData'
-import { openClashDashboard, Dashboard } from './OpenClash'
+import { openClashDashboard, Dashboard, firstDashboard, manualDashboard } from './OpenClash'
 import { webview, WebNetErrorList } from '@kit.ArkWeb'
 import { picker } from '@kit.CoreFileKit'
 import { foreground } from '../Foreground'
@@ -271,14 +271,40 @@ export struct WebPanel {
     const service = this.service
     try {
       const panel = targetUrl(service, this.activeChannel)
-      const direct = /^\/ui\/(zashboard|metacubexd)\/$/.exec(panel.pathname)
-      if (direct && panel.href === panel.origin + panel.pathname) {
-        const manual = await readCredential(service.id)
-        return { name: direct[1], secret: manual?.secret || undefined }
+      const direct = /^\/ui\/(zashboard|metacubexd|yacd|dashboard)\/?$/.exec(panel.pathname)
+      if (direct && !panel.search) {
+        const manual = (await readCredential(service.id))?.secret ?? ''
+        if (!manual && (panel.hash || !panel.pathname.endsWith('/') || direct[1] === 'yacd' || direct[1] === 'dashboard')) {
+          return undefined
+        }
+        return manualDashboard(direct[1], manual)
       }
+      if (panel.href !== `${panel.origin}/ui/` && panel.href !== `${panel.origin}/ui`) {
+        return undefined
+      }
+      const manual = (await readCredential(service.id))?.secret ?? ''
+      const active = (): boolean => this.active(key) && foreground.active
+      if (!active()) {
+        return undefined
+      }
+      const preferred = await this.preferredDashboard(active, manual)
+      if (preferred || !manual || !active()) {
+        return preferred
+      }
+      return await firstDashboard(panel.origin, this.requests, manual)
+    } catch {
+      // Inaccessible credentials must leave manual login available.
+      return undefined
+    }
+  }
+
+  private async preferredDashboard(active: () => boolean, manual: string): Promise<Dashboard | undefined> {
+    const service = this.service
+    try {
       if (this.activeChannel !== 'lan' || service.source !== 'auto_discovered' || this.attempts !== 0) {
         return undefined
       }
+      const panel = targetUrl(service, this.activeChannel)
       const core = this.services.find((s: ServiceEndpoint) => s.source === 'core_luci' &&
         s.routerId === service.routerId && !!s.lanUrl)
       if (!core) {
@@ -289,11 +315,6 @@ export struct WebPanel {
         panel.href !== `${panel.origin}/ui/` || !/^\/cgi-bin\/luci\/?$/.test(luci.pathname) ||
         !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(panel.hostname) ||
         !/^\d+\.\d+\.\d+\.\d+$/.test(panel.hostname)) {
-        return undefined
-      }
-      const manual = (await readCredential(service.id))?.secret ?? ''
-      const active = (): boolean => this.active(key) && foreground.active
-      if (!active()) {
         return undefined
       }
       const access = await management.restoreExisting(core, 'lan', active)

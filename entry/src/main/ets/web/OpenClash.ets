@@ -1,3 +1,4 @@
+import { rcp } from '@kit.RemoteCommunicationKit'
 import { ManagementAccess } from './OpenWrtAuthManager'
 import { ScanSession } from '../network/ScanSession'
 
@@ -11,14 +12,14 @@ interface OpenClashStatus {
   dashboard?: boolean
 }
 
-export function selectDashboard(info: OpenClashStatus): string | undefined {
+export function selectDashboard(info: OpenClashStatus, preferredOnly: boolean = false): string | undefined {
   const installed: string[] = []
   if (info.zashboard === true) installed.push('zashboard')
   if (info.metacubexd === true) installed.push('metacubexd')
   if (info.yacd === true) installed.push('yacd')
   if (info.dashboard === true) installed.push('dashboard')
   const preferred = typeof info.default_dashboard === 'string' ? info.default_dashboard.toLowerCase() : ''
-  return installed.includes(preferred) ? preferred : installed[0]
+  return installed.includes(preferred) ? preferred : (preferredOnly ? undefined : installed[0])
 }
 
 async function query(origin: string, action: 'dashboard_type' | 'status', requests: ScanSession,
@@ -44,10 +45,54 @@ export interface Dashboard {
   secret?: string
 }
 
+export function manualDashboard(name: string, secret: string): Dashboard {
+  if (secret && (name === 'zashboard' || name === 'metacubexd')) {
+    return { name, secret }
+  }
+  return { name }
+}
+
+export async function firstDashboard(origin: string, requests: ScanSession, secret: string): Promise<Dashboard | undefined> {
+  if (requests.cancelled) {
+    return undefined
+  }
+  const session = rcp.createSession({ requestConfiguration: {
+    transfer: { autoRedirect: false, timeout: { connectMs: 1200, transferMs: 2500 } }
+  } })
+  const abort = (): void => { session.cancel() }
+  requests.track(abort)
+  try {
+    const response = await session.get(`${origin}/ui/`)
+    if (response.statusCode !== 200 || requests.cancelled) {
+      return undefined
+    }
+    // Only use the directory name. Never navigate to an arbitrary link from the listing.
+    const html = response.toString() ?? ''
+    const links = /<a\b[^>]*?\shref\s*=\s*["']([^"']+)["']/gi
+    let link = links.exec(html)
+    while (link) {
+      const href = link[1]
+      const path = href.startsWith(`${origin}/ui/`) ? href.substring(origin.length) : href
+      const match = /^(?:\.\/|\/ui\/)?(zashboard|metacubexd|yacd|dashboard)\/?$/.exec(path)
+      if (match) {
+        return manualDashboard(match[1], secret)
+      }
+      link = links.exec(html)
+    }
+    return undefined
+  } catch {
+    // The original Web entry remains available if the directory cannot be read.
+    return undefined
+  } finally {
+    requests.untrack(abort)
+    session.close()
+  }
+}
+
 export async function openClashDashboard(origin: string, port: string, requests: ScanSession,
   active: () => boolean, access: ManagementAccess, manualSecret: string): Promise<Dashboard | undefined> {
   const info = await query(origin, 'dashboard_type', requests, active, access)
-  const name = info ? selectDashboard(info) : undefined
+  const name = info ? selectDashboard(info, !!manualSecret) : undefined
   if (!name) {
     return undefined
   }
