@@ -119,6 +119,7 @@ export struct WebPanel {
   private documentId: number = 0
   private attempts: number = 0
   private basicCredential?: Credential
+  private basicEntry: string = ''
   private dashboardPage: string = ''
   private dashboardScripts: ScriptItem[] = []
   private pendingDashboard: boolean = false
@@ -142,6 +143,7 @@ export struct WebPanel {
         this.open(this.pendingOpen)
       }
     } else {
+      this.saveCookies()
       this.checkTimer.pause()
       this.maskTimer.pause()
     }
@@ -156,6 +158,7 @@ export struct WebPanel {
 
   aboutToDisappear(): void {
     foreground.unsubscribe(this.visibilityChanged)
+    this.saveCookies()
     this.disposed = true
     this.detachManagement()
     this.requests.cancel()
@@ -163,6 +166,13 @@ export struct WebPanel {
     this.basicCredential = undefined
     this.checkTimer.cancel()
     this.maskTimer.cancel()
+  }
+
+  private saveCookies(): void {
+    if (this.attached && this.service.source !== 'core_luci') {
+      // ArkWeb otherwise batches persistent cookies for up to 30 seconds.
+      webview.WebCookieManager.saveCookieAsync().catch(() => console.warn('无法保存网页 Cookie'))
+    }
   }
 
   private active(key: number): boolean {
@@ -207,6 +217,8 @@ export struct WebPanel {
   // Recreate the Web and history stack when changing origin. Old requests, file
   // pickers, AssetStore reads and callbacks must not affect the new session.
   private restart(channel: string, resetAuth: boolean): void {
+    this.saveCookies()
+    this.basicEntry = ''
     this.detachManagement()
     this.suspended = false
     this.pendingOpen = undefined
@@ -332,8 +344,9 @@ export struct WebPanel {
       if (saved !== pair && !(manual && saved === metadata)) {
         const result = await this.getUIContext().getPromptAction().showDialog({
           title: manual ? '允许读取 OpenClash 默认面板？' : '允许 OpenClash 免登？',
-          message: manual ? `使用 ${luci.origin} 的 LuCI 会话查询默认面板，使用你填写的密钥连接 ${panel.origin}，不读取 OpenClash 密钥。` :
-            `使用 ${luci.origin} 的 LuCI 会话读取默认面板和密钥，交给 ${panel.origin}。仅在信任此网络和设备时允许。WrtMate 只记住授权，不保存密钥。`,
+          message: (manual ? `使用 ${luci.origin} 的 LuCI 会话查询默认面板，使用你填写的密钥连接 ${panel.origin}，不读取 OpenClash 密钥。` :
+            `使用 ${luci.origin} 的 LuCI 会话读取默认面板和密钥，交给 ${panel.origin}。仅在信任此网络和设备时允许。`) +
+            '面板可能将密钥保存在本机网页存储中，可在设置中清理浏览数据。',
           buttons: [{ text: '手动登录', color: $r('app.color.muted') },
             { text: '允许并记住', color: $r('app.color.action_text') }]
         })
@@ -511,6 +524,9 @@ export struct WebPanel {
         }
       }
       if (this.active(key)) {
+        if (this.service.authType === 'basic_auth' && !/[?#]/.test(page)) {
+          this.basicEntry = page
+        }
         this.controller.loadUrl(page)
       }
     } catch (error) {
@@ -555,6 +571,11 @@ export struct WebPanel {
       return false
     }
     if (sameOrigin(this.origin, value)) {
+      if (this.basicEntry && request.isMainFrame()) {
+        const entryGet = this.attempts === 0 && request.getRequestMethod() === 'GET' &&
+          (value === this.basicEntry || request.isRedirect()) && !/[?#]/.test(value)
+        this.basicEntry = entryGet ? value : ''
+      }
       return false
     }
     if (request.isMainFrame()) {
@@ -654,9 +675,21 @@ export struct WebPanel {
       event.handler.cancel()
       return
     }
+    if (this.basicEntry && !this.hasEntryCookies()) {
+      this.basicEntry = ''
+    }
     this.attempts++
     if (!event.handler.confirm(credential.username, credential.password)) {
       this.error = BASIC_REJECTED
+    }
+  }
+
+  private hasEntryCookies(): boolean {
+    try {
+      return webview.WebCookieManager.fetchCookieSync(this.basicEntry).length > 0
+    } catch {
+      console.warn('无法读取网页 Cookie，跳过认证后的首屏刷新')
+      return false
     }
   }
 
@@ -831,11 +864,20 @@ export struct WebPanel {
     if (this.error) {
       return
     }
+    this.saveCookies()
     const doc = this.documentId
     this.progress = 100
     if (this.firstPage) {
       this.firstPage = false
       this.controller.clearHistory()
+      // The Basic challenge response can omit existing cookies. Revalidate only the initial GET.
+      const refresh = this.attempts === 1 && this.basicEntry === page && foreground.active &&
+        this.controller.getUrl() === page
+      this.basicEntry = ''
+      if (refresh) {
+        this.controller.refresh()
+        return
+      }
     }
     if (this.access) {
       if (!managementUrl(this.origin, page)) {
@@ -1041,7 +1083,7 @@ export struct WebPanel {
   @Builder
   private browser(key: number) {
     Web({ src: '', controller: this.controller,
-      incognitoMode: this.service.source === 'core_luci' || this.dashboardScripts.length > 0 }).width('100%').height('100%')
+      incognitoMode: this.service.source === 'core_luci' }).width('100%').height('100%')
       .javaScriptOnDocumentStart(this.dashboardScripts)
       .javaScriptAccess(true).domStorageAccess(true).fileAccess(this.service.source !== 'core_luci').mixedMode(MixedMode.None)
       .multiWindowAccess(false).onConsole(() => true).onControllerAttached(() => { this.open(key) })
@@ -1058,6 +1100,9 @@ export struct WebPanel {
       })
       .onPageBegin((event) => this.begin(key, event.url))
       .onNavigationEntryCommitted((event) => {
+        if (this.active(key) && this.basicEntry && event.isMainFrame && event.url !== 'about:blank' && this.attempts === 0) {
+          this.basicEntry = ''
+        }
         if (this.active(key) && this.proxyPending && event.isMainFrame && event.url !== 'about:blank') {
           this.proxyPending = false
         }
@@ -1093,6 +1138,7 @@ export struct WebPanel {
           !event.request.isMainFrame() || !sameOrigin(this.origin, event.request.getRequestUrl())) {
           return
         }
+        this.basicEntry = ''
         const status = event.response.getResponseCode()
         if (status === 401) {
           this.error = this.attempts > 0 ? BASIC_REJECTED : AUTH_REQUIRED
